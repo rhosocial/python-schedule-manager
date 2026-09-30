@@ -1,0 +1,59 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+*.manifest
+*.spec
+pip-log.txt
+pip-delete-this-directory.txt
+htmlcov/
+.tox/
+.nox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.py,cover
+.hypothesis/
+.pytest_cache/
+cover/
+*.log
+.env
+.env.*
+!.env.example
+# Same role as .env but the name does not match the patterns above, and it holds
+# a database password. It is untracked, so one `git add -A` from being committed.
+supabase.env
+# Deployment material: the production CA lives here but is not part of the
+# project. Certificates are not secrets, which is exactly why they end up
+# committed by accident.
+*.crt
+*.pem
+*.key
+.venv*/
+venv/
+ENV/
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.claude/plan/
