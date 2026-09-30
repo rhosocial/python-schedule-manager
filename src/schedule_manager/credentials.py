@@ -1,0 +1,85 @@
+# src/schedule_manager/credentials.py
+"""This service's credential source: a bearer token from ``sm_api_tokens``.
+
+The only thing that decides who is calling.  It exists so the service can use
+``rhosocial.mcpserver``'s identity, ownership and isolation without adopting its
+OAuth machinery, and so the one credential check in this codebase has a single
+implementation -- ``User.resolve_token`` -- that the CLI, the HTTP path and this
+all go through.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from rhosocial.mcpserver import SELF_ISSUED, Principal
+
+from schedule_manager.errors import ScheduleManagerError, Unauthenticated
+from schedule_manager.models.user import User
+
+__all__ = ["ApiTokenCredentialSource"]
+
+
+class ApiTokenCredentialSource:
+    """Resolves ``Authorization: Bearer <token>`` against ``sm_api_tokens``.
+
+    Satisfies ``rhosocial.mcpserver.CredentialSource`` structurally: no base
+    class, no configuration object, one injected callable.  That is the point --
+    a service that checked its own tokens must not have to learn anything about
+    the MCP library's internals to plug in.
+
+    **The two failure shapes are kept apart on purpose.**  An unrecognised token
+    returns ``None``; a recognised one that is revoked, expired, or belongs to a
+    deactivated user raises.  A transport turns the first into a plain 401 and
+    the second into a log line naming the cause, which is the difference between
+    "this client has a stale token" and "an administrator disabled an account".
+    Collapsing them would make a deliberate revocation look like a typo.
+    """
+
+    __slots__ = ()
+
+    async def verify(self, token: str) -> Principal | None:
+        if not token or not token.strip():
+            return None
+        try:
+            record = await User.resolve_token(token)
+        except Unauthenticated:
+            # `resolve_token` raises for an unknown token as well as for a
+            # refused one, and the two are not the same answer. Only the second
+            # is a credential we recognised; re-reading the message to tell them
+            # apart would couple this to a string, so the lookup is redone
+            # cheaply to find out which happened.
+            if await self._is_known(token):
+                raise
+            return None
+        except ScheduleManagerError:
+            return None
+        return Principal(
+            central_user_id=str(record.user_id),
+            # Not an OAuth client: there is no client, only a caller who was
+            # issued a token. `SELF_ISSUED` says that honestly; an empty string
+            # would read as a client that failed to identify itself.
+            client_id=SELF_ISSUED,
+            scopes=frozenset(record.scope_list or ()),
+            expires_at=int(record.expires_at.timestamp()) if record.expires_at else None,
+            token_id=str(record.id),
+        )
+
+    def metadata(self) -> dict[str, Any] | None:
+        """Nothing to discover.
+
+        This service issues and checks its own tokens, so there is no
+        authorization server for a client to find.  ``None`` makes the
+        well-known path a 404; a document with an ``authorization_servers``
+        entry would send a client off to authenticate against a host that does
+        not exist.
+        """
+        return None
+
+    @staticmethod
+    async def _is_known(token: str) -> bool:
+        """Was this token ever ours?  One extra lookup, only on a refusal."""
+        from schedule_manager.models.token import ApiToken, hash_token
+
+        record = await ApiToken.find_one({"token_hash": hash_token(token.strip())})
+        return record is not None
