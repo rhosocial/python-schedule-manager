@@ -16,10 +16,12 @@ import json
 import os
 import sys
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any
 
 from pydantic import ValidationError
 from rhosocial.activerecord.backend.errors import DatabaseError
+from rhosocial.activerecord.connection.pool import AsyncBackendPool
+
 from .config import configure_logging, get_token
 from .db import close_pool, connection, create_pool
 from .errors import (
@@ -68,13 +70,13 @@ def _human(data: dict) -> str:
 
 
 def _emit(data: dict) -> None:
-    if getattr(_CURRENT_ARGS, "human", False):
+    if getattr(_ARGS, "human", False):
         print(_human(data))
         sys.exit(EXIT_OK)
     _ok(data)
 
 
-def _parse_datetime(s: Optional[str]) -> Optional[datetime]:
+def _parse_datetime(s: str | None) -> datetime | None:
     if s is None:
         return None
     try:
@@ -106,8 +108,10 @@ def _schedule_dict(s: Schedule) -> dict:
 
 # ── Init ─────────────────────────────────────────────────────────────────────
 
-_CURRENT_ARGS = argparse.Namespace(human=False)
-_POOL = None
+#: Parsed arguments the helpers need before ``_run`` threads them through.
+#: A mutable container rather than a rebinding module global: assignment is what
+#: ``global`` exists for, and this only ever has its attributes set.
+_ARGS = argparse.Namespace(human=False)
 
 #: Management commands provision and revoke credentials, so they cannot require
 #: one — that is circular.  They are authorised by local access instead: whoever
@@ -116,28 +120,35 @@ _POOL = None
 MANAGEMENT_COMMANDS = frozenset({"user", "token"})
 
 
-async def _init() -> None:
-    """Connect, then bind one pooled connection to this task.
+async def _init(args: argparse.Namespace) -> AsyncBackendPool | None:
+    """Build the pool, configure logging, and read the token.
 
-    The pool has to exist before the connection can be acquired, and it is
-    stored on the module because ``_run`` needs it again to close.
+    Returns the pool rather than storing it, so that closing it has exactly one
+    owner: ``_run``.  A module-level pool needed a `global` to assign and left
+    the question of who closes it to whoever read the name next.
+
+    **Authentication does not happen here.**  It is a database query, and every
+    database query belongs inside :func:`~schedule_manager.db.connection`, which
+    is what binds the models to a connection.  Calling ``User.authenticate``
+    before entering that scope is what forced the old design to keep a
+    process-wide fallback backend on the models -- a binding with no connection
+    to release, and therefore one that leaked every time the pool was replaced.
     """
-    global _POOL
     try:
-        _POOL = await create_pool()
+        pool = await create_pool()
         configure_logging()
     except DatabaseError as e:
         _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
-        return
+        return None
 
-    if _CURRENT_ARGS.command in MANAGEMENT_COMMANDS:
-        return
+    if args.command in MANAGEMENT_COMMANDS:
+        return pool
 
     try:
-        token = getattr(_CURRENT_ARGS, "token", None) or get_token()
+        token = getattr(args, "token", None) or get_token()
     except DatabaseError as e:
         _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
-        return
+        return None
     if not token:
         _err(
             "UNAUTHENTICATED",
@@ -145,15 +156,26 @@ async def _init() -> None:
             "SCHEDULE_TOKEN_FILE (see .env.example).",
             EXIT_UNAUTHENTICATED,
         )
+        return None
+    return pool
+
+
+async def _authenticate(token: str) -> bool:
+    """Bind the CLI identity, inside a connection scope.
+
+    A query like any other.  The caller has already opened one, so the models
+    resolve to that connection and this adds no connection of its own.
+    """
     try:
         user = await User.authenticate(token)
     except Unauthenticated as e:
         _err("UNAUTHENTICATED", str(e), EXIT_UNAUTHENTICATED)
-        return
+        return False
     except AccountClosed as e:
         _err("FORBIDDEN", str(e), EXIT_FORBIDDEN)
-        return
+        return False
     set_cli_user(user.id, token)
+    return True
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
@@ -391,11 +413,11 @@ async def _cmd_token_list(args: argparse.Namespace) -> None:
     _emit({"items": items, "total": len(items)})
 
 
-def _split_scopes(raw: Optional[str]) -> Optional[list[str]]:
+def _split_scopes(raw: str | None) -> list[str] | None:
     return [s.strip() for s in raw.split(",") if s.strip()] if raw else None
 
 
-async def _find_token(token_id: int) -> Optional[ApiToken]:
+async def _find_token(token_id: int) -> ApiToken | None:
     return await ApiToken.find_one(token_id)
 
 
@@ -687,16 +709,27 @@ async def _run(args: argparse.Namespace) -> None:
                 f"'{args.command}' needs a subcommand. Use --help.",
                 EXIT_ARGS,
             )
-    global _CURRENT_ARGS
-    _CURRENT_ARGS = args
-    await _init()
+    _ARGS.__dict__.update(vars(args))
+    pool = await _init(args)
+    if pool is None:
+        return
     try:
         # One connection for the whole command: every model resolves to it, and
-        # the command's transactions all live inside this scope.
-        async with connection(_POOL):
+        # the command's transactions all live inside this scope.  Authentication
+        # is inside it too, because it is a query and there is no other scope to
+        # be in.
+        async with connection(pool):
+            if args.command not in MANAGEMENT_COMMANDS:
+                try:
+                    token = getattr(args, "token", None) or get_token()
+                except DatabaseError as e:
+                    _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
+                    return
+                if not await _authenticate(token):
+                    return
             await args.func(args)
     finally:
-        await close_pool(_POOL)
+        await close_pool(pool)
 
 
 def main() -> None:

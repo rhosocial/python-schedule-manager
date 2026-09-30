@@ -9,7 +9,6 @@ from dateutil.rrule import rrulestr
 from dateutil.tz import tzutc
 from pydantic import Field, field_validator, model_validator
 
-from ..tables import TABLES
 from rhosocial.activerecord.base.field_proxy import FieldProxy
 from rhosocial.activerecord.field.soft_delete import DefaultAsyncSoftDeleteMixin
 from rhosocial.activerecord.field.timestamp import DefaultTimestampMixin
@@ -42,7 +41,7 @@ class Schedule(
     caller cannot reach another user's row by passing a different id.
     """
 
-    __table_name__ = TABLES.table("schedules")
+    __table_name__ = "sm_schedules"
     __pk_auto_generated__ = True
     __query_class__ = UserScopedQuery
     __jsonb_list_fields__ = _JSON_LIST_FIELDS

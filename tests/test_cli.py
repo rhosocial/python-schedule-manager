@@ -35,7 +35,11 @@ def _run(*args: str, token: str | None = None, expect_exit: int = 0, env_extra=N
         [VENV_PYTHON, "-m", "schedule_manager.cli", *args],
         capture_output=True,
         text=True,
-        timeout=60,
+        # Generous, and measured rather than guessed: importing the CLI's
+        # dependency tree costs about 12s in this environment, so a test that
+        # drives five commands pays it five times.  The previous 60s budget was
+        # the first thing to run out, and the failure read as a hang.
+        timeout=180,
         env=env,
     )
     if result.returncode != expect_exit:
@@ -184,7 +188,7 @@ class TestCommands:
             [VENV_PYTHON, "-m", "schedule_manager.cli", "--human", "whoami"],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=180,
             env={**os.environ, "SCHEDULE_TOKEN": token},
         )
         assert result.returncode == 0

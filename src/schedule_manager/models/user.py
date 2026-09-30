@@ -22,7 +22,6 @@ from rhosocial.activerecord.field.timestamp import DefaultTimestampMixin
 from rhosocial.activerecord.model import AsyncActiveRecord
 
 from ..errors import AccountClosed, Unauthenticated, UsernameTaken
-from ..tables import TABLES
 from .token import ApiToken, ApiTokenScope, generate_token, hash_token
 
 # Closed vocabulary: the SDK derives `scopes_supported` for the protected
@@ -260,7 +259,7 @@ class UserAccountMixin:
 class User(UserAccountMixin, DefaultTimestampMixin, AsyncActiveRecord):
     """Account holder.  Readable across users by design — see the module docstring."""
 
-    __table_name__ = TABLES.table("users")
+    __table_name__ = "sm_users"
     __pk_auto_generated__ = True
 
     c: ClassVar[FieldProxy] = FieldProxy()

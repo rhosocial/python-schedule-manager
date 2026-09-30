@@ -25,8 +25,8 @@ outside any pool context (``setup_db``, mostly).
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import AsyncIterator, Optional
 
 from rhosocial.activerecord.backend.impl.postgres.backend import AsyncPostgresBackend
 from rhosocial.activerecord.backend.impl.postgres.config import PostgresConnectionConfig
@@ -40,24 +40,27 @@ from .models import ApiToken, ApiTokenScope, Schedule, User
 
 MODELS = (Schedule, User, ApiToken, ApiTokenScope)
 
-
 async def create_pool(
-    config: Optional[PostgresConnectionConfig] = None,
+    config: PostgresConnectionConfig | None = None,
 ) -> AsyncBackendPool:
-    """Configure every model and return a warmed-up connection pool.
+    """Build a connection pool.  Does not touch the models.
 
-    Configuration happens here rather than at acquire time because
-    ``configure()`` is what triggers dialect introspection, and the models need
-    their fallback backend regardless of whether a pool is in play.
+    Two jobs used to live here, and mixing them is what leaked connections:
+    configuring the models (a *process-wide* binding rather than a per-coroutine
+    one) and building the pool.  Only the second belongs here; the models are
+    bound per coroutine by :func:`connection`, which is where they are used and
+    therefore where they can be released.
+
+    No server-version probe either.  ``AsyncBackendPool`` already calls
+    ``introspect_and_adapt`` on every backend it connects
+    (``AsyncBackendPool._create_backend``), so a connection that has been
+    acquired is already adapted; a separate probe would be a second connection
+    opened for an answer the pool had already obtained.
     """
     connection_config = config or get_db_config()
-    await Schedule.configure(connection_config, AsyncPostgresBackend)
-    fallback = Schedule.backend()
-    for model in MODELS[1:]:
-        model.__backend__ = fallback
 
     sizing = get_pool_config()
-    return await AsyncBackendPool.create(
+    pool = await AsyncBackendPool.create(
         PoolConfig(
             min_size=sizing.min_size,
             max_size=sizing.max_size,
@@ -66,25 +69,45 @@ async def create_pool(
             ),
         )
     )
+    return pool
 
 
-def current_pool() -> Optional[AsyncBackendPool]:
+def current_pool() -> AsyncBackendPool | None:
     """Return the pool active in this task, if any."""
     return _current_pool()
 
 
 @asynccontextmanager
 async def connection(pool: AsyncBackendPool) -> AsyncIterator[AsyncPostgresBackend]:
-    """Bind one pooled connection to this task for the duration of the block.
+    """Bind one pooled connection to the models for the duration of the block.
 
-    Reentrant: a nested ``connection()`` reuses the outer one rather than
-    acquiring a second.
+    This is the coroutine-scope boundary, and it is what ``rhosocial-activerecord``'s
+    own FastAPI example does: acquire a connection, point the models at it,
+    yield, and put them back.  A model operation outside this block has no
+    business reaching the database, and there is no longer a process-wide
+    binding for it to fall back on -- which is the point.
+
+    Reentrant: a nested ``connection()`` reuses the outer connection rather than
+    acquiring a second, because the pool's own context is already a ContextVar
+    and the second acquire would deadlock against a pool at ``max_size``.
+
+    The previous bindings are restored rather than cleared.  A caller that
+    configured the models itself before entering would otherwise find them
+    unbound on exit, and the next operation would fail with a less obvious
+    error than the one that caused it.
     """
     async with pool.connection() as backend:
-        yield backend
+        previous = [(model, model.__backend__) for model in MODELS]
+        for model in MODELS:
+            model.__backend__ = backend
+        try:
+            yield backend
+        finally:
+            for model, prior in previous:
+                model.__backend__ = prior
 
 
-async def close_pool(pool: Optional[AsyncBackendPool]) -> None:
+async def close_pool(pool: AsyncBackendPool | None) -> None:
     """Close the pool, if there is one."""
     if pool is not None and not pool.is_closed:
         await pool.close()
