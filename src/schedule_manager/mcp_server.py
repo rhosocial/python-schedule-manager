@@ -494,7 +494,14 @@ def build_server() -> MCPServer:
         ),
         lifespan=lifespan,
         middleware=[_PooledConnectionMiddleware()],
-        token_verifier=SdkTokenVerifier(),
+        token_verifier=SdkTokenVerifier(
+            # The SDK verifies from its own authentication layer, outside the
+            # request middleware, so the verifier needs the pool and a way into
+            # a connection scope.  Injected rather than imported: this module
+            # imports `credentials`, so importing back would be a cycle.
+            pool=lambda: STATE.pool,
+            connection=connection,
+        ),
         auth=AuthSettings(
             issuer_url=server_config.public_url,
             resource_server_url=server_config.public_url,
