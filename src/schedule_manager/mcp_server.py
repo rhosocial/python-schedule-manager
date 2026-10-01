@@ -17,9 +17,9 @@ import json
 import logging
 import os
 import sys
+from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
-from typing import AsyncIterator, Optional
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.settings import AuthSettings
@@ -29,12 +29,12 @@ from mcp.server.transport_security import TransportSecuritySettings
 
 from .auth import (
     TOOL_SCOPES,
-    TokenTableVerifier,
     clear_resolved,
     parse_bearer,
     publish_resolved,
 )
 from .config import configure_logging, get_server_config
+from .credentials import SdkTokenVerifier
 from .db import close_pool, connection, create_pool
 from .errors import ScheduleManagerError
 from .identity import current_user_id
@@ -223,7 +223,7 @@ class _ScopeEnforcement:
                 if reset is not None:
                     clear_resolved(reset)
 
-    async def _drain_refusal(self, receive, too_large: "_BodyTooLarge") -> None:
+    async def _drain_refusal(self, receive, too_large: _BodyTooLarge) -> None:
         """Read out a body that was refused for being too large.
 
         Skipped entirely when the body had already arrived in full: there is
@@ -241,7 +241,7 @@ class _ScopeEnforcement:
             log.debug("client disconnected while discarding an oversized body: %s", exc)
 
     @staticmethod
-    def _required_scope(payload) -> Optional[str]:
+    def _required_scope(payload) -> str | None:
         """Which scope this call needs, or ``None`` to defer to the SDK.
 
         The whole envelope is caller-controlled, so nothing here is trusted to
@@ -326,7 +326,7 @@ class _ScopeEnforcement:
 
 
 async def _send_json(
-    send, status: int, payload: dict, extra_headers: Optional[list] = None
+    send, status: int, payload: dict, extra_headers: list | None = None
 ) -> None:
     """Emit one complete JSON response.
 
@@ -429,7 +429,7 @@ def _replay(messages: list, receive):
     return replay
 
 
-def _header(scope: dict, name: str) -> Optional[str]:
+def _header(scope: dict, name: str) -> str | None:
     """Read a request header.
 
     ASGI header names arrive as bytes, so the lookup key is encoded before the
@@ -473,7 +473,7 @@ def build_server() -> MCPServer:
         ),
         lifespan=lifespan,
         middleware=[_PooledConnectionMiddleware()],
-        token_verifier=TokenTableVerifier(),
+        token_verifier=SdkTokenVerifier(),
         auth=AuthSettings(
             issuer_url=server_config.public_url,
             resource_server_url=server_config.public_url,
@@ -512,14 +512,14 @@ async def whoami() -> dict:
 @mcp.tool()
 async def create_schedule(
     title: str,
-    description: Optional[str] = None,
+    description: str | None = None,
     status: str = "pending",
     priority: int = 3,
-    start_time: Optional[str] = None,
-    due_time: Optional[str] = None,
-    location: Optional[str] = None,
-    tags: Optional[list] = None,
-    rrule: Optional[str] = None,
+    start_time: str | None = None,
+    due_time: str | None = None,
+    location: str | None = None,
+    tags: list | None = None,
+    rrule: str | None = None,
 ) -> dict:
     """Create a new schedule owned by the authenticated user.
 
@@ -572,14 +572,14 @@ async def get_schedule(schedule_id: int) -> dict:
 @mcp.tool()
 async def update_schedule(
     schedule_id: int,
-    title: Optional[str] = None,
-    description: Optional[str] = None,
-    status: Optional[str] = None,
-    priority: Optional[int] = None,
-    start_time: Optional[str] = None,
-    due_time: Optional[str] = None,
-    location: Optional[str] = None,
-    tags: Optional[list] = None,
+    title: str | None = None,
+    description: str | None = None,
+    status: str | None = None,
+    priority: int | None = None,
+    start_time: str | None = None,
+    due_time: str | None = None,
+    location: str | None = None,
+    tags: list | None = None,
 ) -> dict:
     """Update one of the authenticated user's schedules. Only provided fields change.
 
@@ -642,9 +642,9 @@ async def delete_schedule(schedule_id: int) -> dict:
 async def list_schedules(
     page: int = 1,
     page_size: int = 20,
-    status: Optional[str] = None,
-    priority: Optional[int] = None,
-    keyword: Optional[str] = None,
+    status: str | None = None,
+    priority: int | None = None,
+    keyword: str | None = None,
     sort_by: str = "due_time",
     sort_order: str = "asc",
 ) -> dict:
