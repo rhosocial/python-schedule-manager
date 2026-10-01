@@ -18,15 +18,14 @@ from schedule_manager.mcp_server import (
     MCP_PATH,
     PRM_PATH,
     _BodyTooLarge,
-    _ScopeEnforcement,
-    _drain,
     _discard,
+    _drain,
     _header,
     _replay,
+    _ScopeEnforcement,
 )
 from schedule_manager.models import SCOPES
 from schedule_manager.models.user import READ, WRITE
-
 
 # ── Token header parsing ─────────────────────────────────────────────────────
 
@@ -175,6 +174,17 @@ def _body(payload: dict) -> list:
     return [{"type": "http.request", "body": json.dumps(payload).encode(), "more_body": False}]
 
 
+def _verifier():
+    """The SDK-facing adapter, with no pool injected.
+
+    These tests exercise the refusal paths, which answer ``None`` before any
+    query is attempted, so a missing pool is not what is under test.
+    """
+    from schedule_manager.credentials import SdkTokenVerifier
+
+    return SdkTokenVerifier()
+
+
 class TestScopeGate:
     """The gate must run before the downstream app, and only for tools/call.
 
@@ -196,7 +206,7 @@ class TestScopeGate:
 
                 return _ctx()
 
-        monkeypatch.setattr(mcp_server, "_POOL", _Pool())
+        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
 
     @staticmethod
     def _send() -> _Send:
@@ -326,7 +336,7 @@ class TestScopeGateEnforcement:
             return record
 
         monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-        monkeypatch.setattr(mcp_server, "_POOL", _Pool())
+        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
         return _ScopeEnforcement(downstream, "https://mcp.example.com")
 
     @staticmethod
@@ -349,7 +359,7 @@ class TestScopeGateEnforcement:
             raise error
 
         monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-        monkeypatch.setattr(mcp_server, "_POOL", _Pool())
+        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
         return _ScopeEnforcement(downstream, "https://mcp.example.com")
 
     async def test_invalid_token_gets_401_not_403(self, monkeypatch):
@@ -442,7 +452,7 @@ class TestMalformedEnvelope:
         """
         from schedule_manager import mcp_server
 
-        monkeypatch.setattr(mcp_server, "_POOL", object())
+        monkeypatch.setattr(mcp_server.STATE, "pool", object())
         gate = _ScopeEnforcement(downstream, "http://x:8000")
         raw = json.dumps(payload).encode()
         messages = [{"type": "http.request", "body": raw, "more_body": False}]
@@ -498,7 +508,7 @@ class TestBodyLimit:
         send = _Send()
         # The gate skips itself when no pool is up, so one has to be installed for
         # the size check to be reachable at all.
-        monkeypatch.setattr(mcp_server, "_POOL", object())
+        monkeypatch.setattr(mcp_server.STATE, "pool", object())
         gate = _ScopeEnforcement(downstream, "http://x:8000")
 
         async def receive():
@@ -530,7 +540,7 @@ class TestBodyLimit:
 
                 return _ctx()
 
-        monkeypatch.setattr(mcp_server, "_POOL", _Pool())
+        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
 
         downstream = _Recorder()
         send = _Send()
@@ -569,7 +579,7 @@ class TestBodyLimit:
 
                 return _ctx()
 
-        monkeypatch.setattr(mcp_server, "_POOL", _Pool())
+        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
 
         downstream = _Recorder()
         send = _Send()
@@ -652,7 +662,7 @@ class TestSingleResolutionPerRequest:
         }
 
     async def test_verifier_reuses_the_gate_result(self, monkeypatch):
-        from schedule_manager import auth, mcp_server
+        from schedule_manager import auth
         from schedule_manager.models import User
 
         calls = []
@@ -671,7 +681,7 @@ class TestSingleResolutionPerRequest:
         # Publish the way the gate does, then let the verifier ask.
         reset = auth.publish_resolved("sm_live", _Record())
         try:
-            access = await auth.TokenTableVerifier().verify_token("sm_live")
+            access = await _verifier().verify_token("sm_live")
         finally:
             auth.clear_resolved(reset)
 
@@ -700,7 +710,7 @@ class TestSingleResolutionPerRequest:
 
         reset = auth.publish_resolved("sm_mine", _Record())
         try:
-            await auth.TokenTableVerifier().verify_token("sm_someone_else")
+            await _verifier().verify_token("sm_someone_else")
         finally:
             auth.clear_resolved(reset)
 
@@ -725,8 +735,8 @@ class TestSingleResolutionPerRequest:
     async def test_a_failed_resolution_is_never_published(self, monkeypatch):
         """Failures must stay the SDK's to answer, or 401s turn into 403s."""
         from schedule_manager import auth
-        from schedule_manager.models import User
         from schedule_manager.errors import Unauthenticated
+        from schedule_manager.models import User
 
         async def resolve(_token):
             raise Unauthenticated("unknown token")
@@ -734,7 +744,7 @@ class TestSingleResolutionPerRequest:
         monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
 
         assert auth.take_resolved("sm_bad") is None
-        assert await auth.TokenTableVerifier().verify_token("sm_bad") is None
+        assert await _verifier().verify_token("sm_bad") is None
 
 
 class TestHealthProbe:
@@ -774,7 +784,7 @@ class TestHealthProbe:
     async def _probe(monkeypatch, pool, authorization=None):
         from schedule_manager import mcp_server
 
-        monkeypatch.setattr(mcp_server, "_POOL", pool)
+        monkeypatch.setattr(mcp_server.STATE, "pool", pool)
         downstream = _Recorder()
         send = _Send()
         gate = _ScopeEnforcement(downstream, "http://x:8000")
@@ -792,7 +802,7 @@ class TestHealthProbe:
         assert downstream.called is False
 
     async def test_unavailable_before_the_lifespan_runs(self, monkeypatch):
-        """``_POOL`` is None until the lifespan opens it, which is 503 not 500."""
+        """``STATE.pool`` is None until the lifespan opens it, which is 503 not 500."""
         send, downstream = await self._probe(monkeypatch, None)
         assert send.status == 503
         assert json.loads(send.body) == {"status": "unavailable"}

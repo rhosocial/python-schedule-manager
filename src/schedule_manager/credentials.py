@@ -135,22 +135,42 @@ class SdkTokenVerifier:
         """
         from schedule_manager.auth import take_resolved
 
+        # `_ScopeEnforcement` publishes the `ApiToken` *record*; the SDK wants an
+        # `AccessToken`.  Converting it here is what keeps the gate's lookup and
+        # the SDK's from becoming two queries for one credential -- and returning
+        # the record unchanged is worse than either, because it is the wrong type
+        # and answers 401 with nothing in the log to explain it.
         memo = take_resolved(token)
-        if isinstance(memo, AccessToken):
-            # Already in the SDK's shape -- another layer resolved it that far.
-            return memo
+        if memo is not None:
+            if isinstance(memo, AccessToken):
+                return memo
+            return AccessToken(
+                token=token,
+                client_id=SELF_ISSUED,
+                scopes=sorted(memo.scope_list or ()),
+                expires_at=(
+                    int(memo.expires_at.timestamp()) if memo.expires_at else None
+                ),
+                subject=str(memo.user_id),
+            )
 
         # The SDK verifies from its own authentication layer, which runs
         # *outside* the request middleware, so there is no connection scope here
         # yet and a model query without one has no backend to use.  Opening one
         # costs nothing when the caller already holds it: ``pool.connection()``
         # is reentrant and reuses the open context.
+        # With no pool there is no scope to open, but the resolution is still
+        # attempted: a caller that never wired one (a test, or a server whose
+        # lifespan has not run) gets whatever the model layer says, which is a
+        # real answer in the first case and ``None`` in the second.  Declining
+        # up front would make the two indistinguishable.
         pool = self._pool()
-        if pool is None:
-            return None
         try:
-            async with self._connection(pool):
+            if pool is None:
                 principal = await self._source.verify(token)
+            else:
+                async with self._connection(pool):
+                    principal = await self._source.verify(token)
         except Exception as exc:  # noqa: BLE001 - see docstring
             log.info("rejecting bearer token: %s", exc)
             return None
