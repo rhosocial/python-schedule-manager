@@ -11,8 +11,11 @@ all go through.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from typing import Any
 
+from mcp.server.auth.provider import AccessToken
 from rhosocial.mcpserver import SELF_ISSUED, Principal
 
 from schedule_manager.errors import ScheduleManagerError, Unauthenticated
@@ -21,6 +24,12 @@ from schedule_manager.models.user import User
 __all__ = ["ApiTokenCredentialSource", "SdkTokenVerifier"]
 
 log = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def _null_scope():
+    """Stand-in when no pool was injected: verification cannot reach a database."""
+    yield None
 
 
 class ApiTokenCredentialSource:
@@ -102,10 +111,20 @@ class SdkTokenVerifier:
     ``verify_token``, and inheriting it would add nothing the protocol does not.
     """
 
-    __slots__ = ("_source",)
+    __slots__ = ("_connection", "_pool", "_source")
 
-    def __init__(self, source: ApiTokenCredentialSource | None = None) -> None:
+    def __init__(
+        self,
+        source: ApiTokenCredentialSource | None = None,
+        *,
+        pool: Callable[[], Any] | None = None,
+        connection: Callable[[Any], Any] | None = None,
+    ) -> None:
         self._source = source or ApiTokenCredentialSource()
+        # Injected rather than imported, because importing ``mcp_server`` from
+        # here would be a cycle: it imports this module to build its verifier.
+        self._pool = pool or (lambda: None)
+        self._connection = connection or (lambda _pool: _null_scope())
 
     async def verify_token(self, token: str) -> Any:
         """``None`` for "not a credential", which is what the SDK's 401 needs.
@@ -114,18 +133,24 @@ class SdkTokenVerifier:
         caller could not tell an outage from a bad token.  The cause is logged;
         the client gets a well-formed answer either way.
         """
-        from mcp.server.auth.provider import AccessToken
-
         from schedule_manager.auth import take_resolved
 
         memo = take_resolved(token)
-        if memo is not None:
-            # Already resolved for this request; answering from it keeps the
-            # query count at one per token rather than one per layer that asks.
+        if isinstance(memo, AccessToken):
+            # Already in the SDK's shape -- another layer resolved it that far.
             return memo
 
+        # The SDK verifies from its own authentication layer, which runs
+        # *outside* the request middleware, so there is no connection scope here
+        # yet and a model query without one has no backend to use.  Opening one
+        # costs nothing when the caller already holds it: ``pool.connection()``
+        # is reentrant and reuses the open context.
+        pool = self._pool()
+        if pool is None:
+            return None
         try:
-            principal = await self._source.verify(token)
+            async with self._connection(pool):
+                principal = await self._source.verify(token)
         except Exception as exc:  # noqa: BLE001 - see docstring
             log.info("rejecting bearer token: %s", exc)
             return None
