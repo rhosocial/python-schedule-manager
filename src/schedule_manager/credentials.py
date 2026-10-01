@@ -10,6 +10,7 @@ all go through.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from rhosocial.mcpserver import SELF_ISSUED, Principal
@@ -17,7 +18,9 @@ from rhosocial.mcpserver import SELF_ISSUED, Principal
 from schedule_manager.errors import ScheduleManagerError, Unauthenticated
 from schedule_manager.models.user import User
 
-__all__ = ["ApiTokenCredentialSource"]
+__all__ = ["ApiTokenCredentialSource", "SdkTokenVerifier"]
+
+log = logging.getLogger(__name__)
 
 
 class ApiTokenCredentialSource:
@@ -83,3 +86,55 @@ class ApiTokenCredentialSource:
 
         record = await ApiToken.find_one({"token_hash": hash_token(token.strip())})
         return record is not None
+
+
+class SdkTokenVerifier:
+    """Presents an :class:`ApiTokenCredentialSource` to the MCP SDK.
+
+    The SDK's ``token_verifier`` slot is typed to a class returning its own
+    ``AccessToken``.  This adapts rather than reimplements: the credential check
+    stays in :meth:`ApiTokenCredentialSource.verify`, so the CLI, the HTTP path
+    and the ownership layer all go through one implementation.  A second one
+    would be the copy that eventually forgets to check ``revoked_at``, which is
+    a full authentication bypass rather than a bug someone would notice.
+
+    Not a subclass: the SDK's base class is an ABC whose only method is
+    ``verify_token``, and inheriting it would add nothing the protocol does not.
+    """
+
+    __slots__ = ("_source",)
+
+    def __init__(self, source: ApiTokenCredentialSource | None = None) -> None:
+        self._source = source or ApiTokenCredentialSource()
+
+    async def verify_token(self, token: str) -> Any:
+        """``None`` for "not a credential", which is what the SDK's 401 needs.
+
+        An exception here would become an unhandled 500 on every request, and the
+        caller could not tell an outage from a bad token.  The cause is logged;
+        the client gets a well-formed answer either way.
+        """
+        from mcp.server.auth.provider import AccessToken
+
+        from schedule_manager.auth import take_resolved
+
+        memo = take_resolved(token)
+        if memo is not None:
+            # Already resolved for this request; answering from it keeps the
+            # query count at one per token rather than one per layer that asks.
+            return memo
+
+        try:
+            principal = await self._source.verify(token)
+        except Exception as exc:  # noqa: BLE001 - see docstring
+            log.info("rejecting bearer token: %s", exc)
+            return None
+        if principal is None:
+            return None
+        return AccessToken(
+            token=token,
+            client_id=principal.client_id,
+            scopes=sorted(principal.scopes),
+            expires_at=principal.expires_at,
+            subject=principal.central_user_id,
+        )
