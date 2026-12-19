@@ -14,6 +14,7 @@ from rhosocial.activerecord.field.soft_delete import DefaultAsyncSoftDeleteMixin
 from rhosocial.activerecord.field.timestamp import DefaultTimestampMixin
 from rhosocial.activerecord.model import AsyncActiveRecord
 
+from ..timezones import ZoneResolver
 from .base import JsonbListMixin, UserOwnedMixin, UserScopedQuery
 
 VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
@@ -23,7 +24,8 @@ VALID_STATUSES = {"pending", "in_progress", "completed", "cancelled"}
 #: rows; this clamp is the only backstop.
 MAX_PAGE_SIZE = 100
 
-_JSON_LIST_FIELDS = ("tags", "rdate", "exdate")
+_JSON_LIST_FIELDS = ("tags", "rdate", "exdate", "attendees", "alarms")
+_JSON_OBJECT_FIELDS = ("organizer",)
 
 
 class Schedule(
@@ -45,6 +47,7 @@ class Schedule(
     __pk_auto_generated__ = True
     __query_class__ = UserScopedQuery
     __jsonb_list_fields__ = _JSON_LIST_FIELDS
+    __jsonb_object_fields__ = _JSON_OBJECT_FIELDS
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
@@ -64,6 +67,18 @@ class Schedule(
     rrule: Optional[str] = None
     rdate: Optional[list] = Field(default_factory=list)
     exdate: Optional[list] = Field(default_factory=list)
+    #: iCalendar interoperability (RFC 5545).  ``uid`` is the VEVENT identity;
+    #: ``timezone`` is a TZID used for display, ``all_day`` and ``floating``
+    #: record the two time forms that carry no absolute instant.  The JSONB
+    #: columns hold the properties this model has no first-class column for:
+    #: ``organizer`` is an object, ``attendees`` and ``alarms`` are lists.
+    uid: Optional[str] = None
+    timezone: Optional[str] = None
+    all_day: bool = False
+    floating: bool = False
+    organizer: Optional[dict] = None
+    attendees: Optional[list] = Field(default_factory=list)
+    alarms: Optional[list] = Field(default_factory=list)
 
     @field_validator("title")
     @classmethod
@@ -96,6 +111,61 @@ class Schedule(
         except (ValueError, TypeError) as e:
             raise ValueError(f"invalid RRULE string: {e}") from e
         return v
+
+    @field_validator("uid")
+    @classmethod
+    def normalize_uid(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        return cleaned or None
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if not ZoneResolver.is_known(cleaned):
+            raise ValueError(f"unknown timezone: {v!r}")
+        return cleaned
+
+    @field_validator("organizer")
+    @classmethod
+    def valid_organizer(cls, v: Optional[dict]) -> Optional[dict]:
+        if v is None:
+            return None
+        if not isinstance(v, dict) or not str(v.get("uri") or "").strip():
+            raise ValueError("organizer must be an object with a non-empty 'uri'")
+        return v
+
+    @field_validator("attendees")
+    @classmethod
+    def valid_attendees(cls, v: Optional[list]) -> Optional[list]:
+        for item in v or []:
+            if not isinstance(item, dict) or not str(item.get("uri") or "").strip():
+                raise ValueError("each attendee must be an object with a non-empty 'uri'")
+        return v
+
+    @field_validator("alarms")
+    @classmethod
+    def valid_alarms(cls, v: Optional[list]) -> Optional[list]:
+        for item in v or []:
+            if (
+                not isinstance(item, dict)
+                or not item.get("action")
+                or not item.get("trigger")
+            ):
+                raise ValueError("each alarm must be an object with 'action' and 'trigger'")
+        return v
+
+    @model_validator(mode="after")
+    def validate_time_form(self) -> "Schedule":
+        if self.all_day and self.floating:
+            raise ValueError("all_day and floating cannot both be set")
+        return self
 
     @model_validator(mode="after")
     def validate_timing(self) -> "Schedule":

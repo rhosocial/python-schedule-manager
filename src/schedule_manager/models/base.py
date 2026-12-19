@@ -74,7 +74,12 @@ class UserOwnedMixin(IDataPreparationBehavior):
 
 
 class JsonbListMixin(IDataPreparationBehavior):
-    """Serialises ``list`` fields into the JSON string PostgreSQL JSONB expects.
+    """Serialises JSONB fields into the JSON string PostgreSQL expects.
+
+    Two field lists: ``__jsonb_list_fields__`` for columns holding a list and
+    ``__jsonb_object_fields__`` for columns holding an object.  A value that is
+    already a string is passed through, so a row read back from the database
+    can be saved again without being double-encoded.
 
     This is a ``prepare_save_data`` hook rather than an ``_insert_internal``
     override on purpose: ``bulk_create`` also goes through
@@ -85,10 +90,15 @@ class JsonbListMixin(IDataPreparationBehavior):
     """
 
     __jsonb_list_fields__: ClassVar[tuple[str, ...]] = ()
+    __jsonb_object_fields__: ClassVar[tuple[str, ...]] = ()
 
     def prepare_save_data(self, data: dict, is_new: bool) -> dict:
         for key in self.__jsonb_list_fields__:
             value = data.get(key)
             if isinstance(value, list):
+                data[key] = json.dumps(value, ensure_ascii=False)
+        for key in self.__jsonb_object_fields__:
+            value = data.get(key)
+            if isinstance(value, dict):
                 data[key] = json.dumps(value, ensure_ascii=False)
         return data

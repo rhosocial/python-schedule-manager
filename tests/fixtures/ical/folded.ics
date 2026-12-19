@@ -1,0 +1,15 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example//Fixture//EN
+BEGIN:VEVENT
+UID:folded-1@example.com
+DTSTAMP:20261220T120000Z
+SUMMARY:Quarterly review 中文说明 with a deliberately long value that
+  must be folded
+BEGIN:VALARM
+ACTION:DISPLAY
+TRIGGER;RELATED=END:-PT10M
+DESCRIPTION:Wrap up
+END:VALARM
+END:VEVENT
+END:VCALENDAR
