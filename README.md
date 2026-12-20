@@ -101,7 +101,9 @@ schedule-manager user open --username alice --label laptop
 `RESTRICT`（承载独立数据，不能连带清空）；`sm_api_token_scopes` 指向 `sm_api_tokens`
 用 `CASCADE`（子集合，令牌没了就是垃圾）。
 
-**scope 是封闭词表**：`schedules:read`、`schedules:write`。SDK 用
+**scope 是封闭词表**：`schedule.schedules:read`、`schedule.schedules:write`。命名空间是
+`<app_id>.<resource>:<action>`，`app_id`（`schedule`）与 `/.well-known/agent-app.json`
+发布的清单一致。SDK 用
 `AuthSettings.required_scopes` 生成 PRM 的 `scopes_supported`，库里出现词表外的
 scope 会让两者漂移。无 scope 行的令牌 = 任何工具都不可用（fail-closed）。
 
@@ -147,8 +149,8 @@ scope 按**单个工具**判定，而不是全局：
 | 工具 | 所需 scope |
 |---|---|
 | `whoami` | 无 |
-| `get_schedule` / `list_schedules` / `search_schedules` | `schedules:read` |
-| `create_schedule` / `update_schedule` / `delete_schedule` / `complete_schedule` | `schedules:write` |
+| `get_schedule` / `list_schedules` / `search_schedules` | `schedule.schedules:read` |
+| `create_schedule` / `update_schedule` / `delete_schedule` / `complete_schedule` | `schedule.schedules:write` |
 
 只读令牌不能写，但能读；`whoami` 不需要任何 scope，所以零授权的令牌也知道
 自己是谁。
@@ -240,11 +242,25 @@ opencode
 
 ### 健康检查
 
-`GET /healthz` 无需令牌，返回 `200 {"status":"ok"}` 或 `503 {"status":"unavailable"}`。
-它会真的 `SELECT 1` 探一次数据库——只报告"进程活着"的探针，会把一个连不上库
-的容器报成健康。lifespan 还没建好连接池时（`503`）也是正常状态。
+三个探针都无需令牌，含义不同：
 
-另一个无需令牌的端点是 `/.well-known/oauth-protected-resource`（OAuth 资源元数据），
+| 路径 | 检查 | 返回 |
+|---|---|---|
+| `GET /livez` | 仅进程活着（**零 I/O**） | 恒 `200 {"status":"ok"}` |
+| `GET /readyz` | 一次数据库往返（`SELECT 1`） | `200 {"status":"ok"}` 或 `503 {"status":"unavailable"}` |
+| `GET /healthz` | `/readyz` 的旧别名 | 同 `/readyz` |
+
+liveness 失败意味着重启容器，所以它不碰数据库：数据库故障是 readiness 的事，
+在 liveness 里探测只会把健康进程一起重启。lifespan 还没建好连接池时 readiness 返回
+`503`，这是启动中的正常状态。
+
+### 应用清单
+
+`GET /.well-known/agent-app.json` 无需令牌，发布声明管理面读取的 `AppManifest`：
+`app_id`（`schedule`，也就是所有 scope 的命名空间前缀）、版本、入口（MCP）、健康探针
+地址、权限目录与能力声明。文档不含任何机密，端点不碰数据库。
+
+`/.well-known/oauth-protected-resource`（OAuth 资源元数据）同样无需令牌，
 但它不碰数据库，不能当健康检查用。
 
 ### 容器部署
@@ -392,6 +408,7 @@ src/schedule_manager/
 ├── errors.py       # 三个领域异常
 ├── identity.py     # current_user_id()，身份唯一出口
 ├── auth.py         # SDK TokenVerifier 薄适配器
+├── manifest.py     # /.well-known/agent-app.json 的类型化清单模型
 ├── models/         # base.py / user.py / token.py / schedule.py
 ├── schema/         # _column.py / users.py / tokens.py / schedules.py
 ├── mcp_server.py   # Streamable HTTP

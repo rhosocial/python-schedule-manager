@@ -39,11 +39,17 @@ from .credentials import SdkTokenVerifier
 from .db import close_pool, connection, create_pool
 from .errors import ScheduleManagerError
 from .identity import current_user_id
+from .manifest import ScheduleManifest
 from .models import SCOPES, Schedule, User
 from .schema import create_all
 
-MCP_PATH = "/mcp"
+MCP_PATH = ScheduleManifest.MCP_PATH
+MANIFEST_PATH = ScheduleManifest.PATH
+LIVE_PATH = ScheduleManifest.LIVE_PATH
+READY_PATH = ScheduleManifest.READY_PATH
 PRM_PATH = "/.well-known/oauth-protected-resource"
+#: Kept as an alias of the readiness probe: existing deployments and the
+#: container HEALTHCHECK already poll it.
 HEALTH_PATH = "/healthz"
 
 #: JSON-RPC call bodies are a few hundred bytes.  The SDK caps the request body
@@ -156,14 +162,17 @@ class _ScopeEnforcement:
     A token that does not resolve is passed through untouched, leaving the 401 to
     the SDK so the two paths cannot drift.
 
-    The same wrapper answers the two unauthenticated GETs that have to exist
+    The same wrapper answers the unauthenticated GETs that have to exist
     outside the SDK's own paths: the OAuth protected-resource metadata
-    (:data:`PRM_PATH`) and the health probe (:data:`HEALTH_PATH`).
+    (:data:`PRM_PATH`), the application manifest (:data:`MANIFEST_PATH`), and
+    the health probes (:data:`LIVE_PATH`, :data:`READY_PATH`, and the legacy
+    :data:`HEALTH_PATH`).
     """
 
     def __init__(self, app, resource_url: str) -> None:
         self.app = app
         self.resource_url = resource_url.rstrip("/")
+        self._manifest = ScheduleManifest.build(self.resource_url)
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
@@ -175,8 +184,16 @@ class _ScopeEnforcement:
             await self._send_prm(send)
             return
 
-        if scope.get("method") == "GET" and path == HEALTH_PATH:
-            await self._send_health(STATE.pool, send)
+        if scope.get("method") == "GET" and path == MANIFEST_PATH:
+            await self._send_manifest(send)
+            return
+
+        if scope.get("method") == "GET" and path == LIVE_PATH:
+            await self._send_liveness(send)
+            return
+
+        if scope.get("method") == "GET" and path in (READY_PATH, HEALTH_PATH):
+            await self._send_readiness(STATE.pool, send)
             return
 
         # The pool is created in the lifespan, which runs after this wrapper is
@@ -319,12 +336,31 @@ class _ScopeEnforcement:
             extra_headers=[(b"www-authenticate", f"Bearer {challenge}".encode())],
         )
 
-    async def _send_health(self, pool, send) -> None:
+    async def _send_manifest(self, send) -> None:
+        """Publish the app manifest.
+
+        Unauthenticated and free of secrets, like the PRM document: the
+        management plane has to be able to read it before it has any token for
+        this service.
+        """
+        await _send_json(send, 200, self._manifest.to_document())
+
+    async def _send_liveness(self, send) -> None:
+        """Answer "is the process alive?" with no I/O at all.
+
+        A failed liveness probe means *restart the container*, so it must not
+        depend on anything a restart cannot fix.  The database being down is
+        what readiness reports; pinging it here would get a healthy process
+        restarted.
+        """
+        await _send_json(send, 200, {"status": "ok"})
+
+    async def _send_readiness(self, pool, send) -> None:
         """Report whether this process can actually serve.
 
         ``pool is None`` means the lifespan has not run, which is the normal
         answer while the process is still starting.  Once there is a pool, the
-        database is probed with ``ping`` (``SELECT 1``): a health check that
+        database is probed with ``ping`` (``SELECT 1``): a readiness check that
         never touches the database reports a container that is running but
         unable to answer a single tool call.
 
@@ -340,7 +376,7 @@ class _ScopeEnforcement:
                 async with connection(pool) as backend:
                     healthy = bool(await backend.ping())
             except Exception as exc:
-                log.warning("health check failed: %s", exc)
+                log.warning("readiness check failed: %s", exc)
         await _send_json(
             send, 200 if healthy else 503, {"status": "ok" if healthy else "unavailable"}
         )

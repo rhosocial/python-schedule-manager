@@ -59,10 +59,10 @@ class TestAccountLifecycle:
         assert sorted(scopes) == sorted(SCOPES)
 
     async def test_restricted_scopes(self, tables):
-        user, _ = await User.open_account("gina", scopes=["schedules:read"])
+        user, _ = await User.open_account("gina", scopes=["schedule.schedules:read"])
         record = await ApiToken.query().where(ApiToken.c.user_id == user.id).one()
-        assert await user.has_scope(record.id, "schedules:read") is True
-        assert await user.has_scope(record.id, "schedules:write") is False
+        assert await user.has_scope(record.id, "schedule.schedules:read") is True
+        assert await user.has_scope(record.id, "schedule.schedules:write") is False
 
     async def test_close_account_revokes_tokens(self, tables):
         user, token = await User.open_account("hank")

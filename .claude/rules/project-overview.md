@@ -34,7 +34,8 @@ revoked, never deleted.
 - Uses PostgreSQL with JSONB for tags/rdate/exdate fields
 - Soft delete via `deleted_at` timestamp (never hard-deletes)
 - Auto-managed `created_at`/`updated_at` timestamps
-- Scope vocabulary is closed: `schedules:read`, `schedules:write`
+- Scope vocabulary is closed: `schedule.schedules:read`, `schedule.schedules:write`
+  (`<app_id>.<resource>:<action>`, with `app_id` matching the published manifest)
 
 ## Dependencies
 

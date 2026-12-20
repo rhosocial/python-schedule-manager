@@ -148,16 +148,16 @@ class TestTokenHelpers:
         assert hash_token("sm_abc") != hash_token("sm_abd")
 
     def test_scope_vocabulary(self):
-        assert SCOPES == ("schedules:read", "schedules:write")
+        assert SCOPES == ("schedule.schedules:read", "schedule.schedules:write")
 
     def test_validate_scopes_normalises(self):
-        assert validate_scopes(["schedules:read", " schedules:read ", ""]) == (
-            "schedules:read",
-        )
+        assert validate_scopes(
+            ["schedule.schedules:read", " schedule.schedules:read ", ""]
+        ) == ("schedule.schedules:read",)
 
     def test_validate_scopes_rejects_unknown(self):
         with pytest.raises(ValueError, match="unknown scope"):
-            validate_scopes(["schedules:delete"])
+            validate_scopes(["schedule.schedules:delete"])
 
     def test_empty_scope_set_is_allowed(self):
         assert validate_scopes([]) == ()
