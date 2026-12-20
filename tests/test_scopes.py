@@ -9,14 +9,19 @@ from __future__ import annotations
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from schedule_manager.auth import TOOL_SCOPES, parse_bearer
+from schedule_manager.manifest import AppManifest
 from schedule_manager.mcp_server import (
     DRAIN_CEILING_BYTES,
     HEALTH_PATH,
+    LIVE_PATH,
+    MANIFEST_PATH,
     MAX_BODY_BYTES,
     MCP_PATH,
     PRM_PATH,
+    READY_PATH,
     _BodyTooLarge,
     _discard,
     _drain,
@@ -25,7 +30,7 @@ from schedule_manager.mcp_server import (
     _ScopeEnforcement,
 )
 from schedule_manager.models import SCOPES
-from schedule_manager.models.user import READ, WRITE
+from schedule_manager.models.user import APP_ID, READ, WRITE
 
 # ── Token header parsing ─────────────────────────────────────────────────────
 
@@ -748,11 +753,14 @@ class TestSingleResolutionPerRequest:
 
 
 class TestHealthProbe:
-    """``/healthz`` is 200 only while the process can actually answer a tool call.
+    """The probes are 200 only while what they report on is actually true.
 
-    A probe that skips the database reports a container that is running but
-    cannot serve; one that returns anything other than 200/503 — a 500 from an
-    escaping exception, say — is not what a load balancer or Docker expects.
+    ``/livez`` is the process, with no I/O at all; ``/readyz`` (and its legacy
+    alias ``/healthz``) is the database.  A readiness probe that skips the
+    database reports a container that is running but cannot serve; one that
+    returns anything other than 200/503 -- a 500 from an escaping exception,
+    say -- is not what a load balancer or Docker expects.  And a liveness probe
+    that touches the database would restart healthy processes during an outage.
     """
 
     @staticmethod
@@ -781,7 +789,7 @@ class TestHealthProbe:
         return _Pool()
 
     @staticmethod
-    async def _probe(monkeypatch, pool, authorization=None):
+    async def _probe(monkeypatch, pool, authorization=None, path=HEALTH_PATH):
         from schedule_manager import mcp_server
 
         monkeypatch.setattr(mcp_server.STATE, "pool", pool)
@@ -789,7 +797,7 @@ class TestHealthProbe:
         send = _Send()
         gate = _ScopeEnforcement(downstream, "http://x:8000")
         await gate(
-            _scope(authorization, method="GET", path=HEALTH_PATH),
+            _scope(authorization, method="GET", path=path),
             _replay([], _empty),
             send,
         )
@@ -833,3 +841,105 @@ class TestHealthProbe:
     async def test_a_bogus_token_does_not_change_the_answer(self, monkeypatch):
         send, _ = await self._probe(monkeypatch, self._pool(True), authorization="Bearer sm_bogus")
         assert send.status == 200
+
+    async def test_readyz_is_the_same_answer_as_healthz(self, monkeypatch):
+        send, downstream = await self._probe(monkeypatch, self._pool(True), path=READY_PATH)
+        assert send.status == 200
+        assert json.loads(send.body) == {"status": "ok"}
+        assert downstream.called is False
+
+    async def test_readyz_is_unavailable_without_a_pool(self, monkeypatch):
+        send, _ = await self._probe(monkeypatch, None, path=READY_PATH)
+        assert send.status == 503
+
+    async def test_livez_answers_without_a_pool(self, monkeypatch):
+        """Liveness is about the process, so it must not wait for the lifespan."""
+        send, downstream = await self._probe(monkeypatch, None, path=LIVE_PATH)
+        assert send.status == 200
+        assert json.loads(send.body) == {"status": "ok"}
+        assert downstream.called is False
+
+    async def test_livez_does_no_io(self, monkeypatch):
+        """A liveness failure restarts the container, so it must not read the
+        database: a database outage would then restart every healthy process."""
+
+        class _UntouchablePool:
+            def connection(self):
+                raise AssertionError("liveness must not touch the database")
+
+        send, _ = await self._probe(monkeypatch, _UntouchablePool(), path=LIVE_PATH)
+        assert send.status == 200
+
+
+class TestAppManifest:
+    """The document published at ``/.well-known/agent-app.json``.
+
+    Read back through the typed model rather than asserted key by key: the
+    model is the contract, and a round trip catches both a missing field and
+    one that no longer validates.
+    """
+
+    PUBLIC_URL = "https://schedule.example.com"
+
+    @staticmethod
+    async def _fetch(monkeypatch, public_url: str = PUBLIC_URL):
+        from schedule_manager import mcp_server
+
+        monkeypatch.setattr(mcp_server.STATE, "pool", None)
+        downstream = _Recorder()
+        send = _Send()
+        gate = _ScopeEnforcement(downstream, public_url)
+        await gate(_scope(method="GET", path=MANIFEST_PATH), _replay([], _empty), send)
+        return send, downstream
+
+    @staticmethod
+    def _document(send: _Send) -> AppManifest:
+        return AppManifest.model_validate(json.loads(send.body))
+
+    async def test_served_without_a_token_or_a_pool(self, monkeypatch):
+        send, downstream = await self._fetch(monkeypatch)
+        assert send.status == 200
+        assert send.headers["content-type"] == "application/json"
+        assert downstream.called is False
+
+    async def test_app_id_is_the_scope_namespace(self, monkeypatch):
+        send, _ = await self._fetch(monkeypatch)
+        assert self._document(send).app_id == APP_ID
+
+    async def test_permissions_are_the_scope_vocabulary(self, monkeypatch):
+        send, _ = await self._fetch(monkeypatch)
+        document = self._document(send)
+        assert tuple(permission.name for permission in document.permissions) == SCOPES
+        for permission in document.permissions:
+            assert permission.name.startswith(f"{document.app_id}.")
+
+    async def test_health_names_both_probes(self, monkeypatch):
+        send, _ = await self._fetch(monkeypatch)
+        health = self._document(send).health
+        assert health["live"] == f"{self.PUBLIC_URL}{LIVE_PATH}"
+        assert health["ready"] == f"{self.PUBLIC_URL}{READY_PATH}"
+
+    async def test_mcp_entry_point(self, monkeypatch):
+        send, _ = await self._fetch(monkeypatch)
+        assert (
+            self._document(send).entry_points["mcp"] == f"{self.PUBLIC_URL}{MCP_PATH}"
+        )
+
+    async def test_declared_languages_are_consistent(self, monkeypatch):
+        send, _ = await self._fetch(monkeypatch)
+        document = self._document(send)
+        assert document.languages
+        assert document.default_language in document.languages
+
+    async def test_unknown_fields_are_ignored_like_the_platform_reader(self, monkeypatch):
+        send, _ = await self._fetch(monkeypatch)
+        raw = json.loads(send.body)
+        raw["a_field_from_a_newer_contract"] = {"kept": "out of the way"}
+        assert AppManifest.model_validate(raw).app_id == APP_ID
+
+    async def test_a_permission_outside_the_app_id_is_refused(self, monkeypatch):
+        send, _ = await self._fetch(monkeypatch)
+        raw = json.loads(send.body)
+        raw["permissions"] = [{"name": "elsewhere.schedules:read", "label": {}}]
+        with pytest.raises(ValidationError, match="outside the app id"):
+            AppManifest.model_validate(raw)

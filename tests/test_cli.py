@@ -128,8 +128,11 @@ class TestCommands:
         data = _run("whoami", token=token)
         assert data["data"]["username"] == "cli-user"
         assert data["data"]["is_active"] is True
-        assert "schedules:read" in data["data"]["scopes"]
-        assert data["data"]["available_scopes"] == ["schedules:read", "schedules:write"]
+        assert "schedule.schedules:read" in data["data"]["scopes"]
+        assert data["data"]["available_scopes"] == [
+            "schedule.schedules:read",
+            "schedule.schedules:write",
+        ]
 
     def test_create_and_get(self, tables, account):
         _user, token = account
@@ -270,10 +273,12 @@ class TestManagement:
         assert "unknown scope" in data["error"]["message"]
 
     def test_restricted_scope_is_honoured(self, tables):
-        opened = _run("user", "open", "--username", "readonly", "--scope", "schedules:read")
+        opened = _run(
+            "user", "open", "--username", "readonly", "--scope", "schedule.schedules:read"
+        )
         token = opened["data"]["token"]
         who = _run("whoami", token=token)
-        assert who["data"]["scopes"] == ["schedules:read"]
+        assert who["data"]["scopes"] == ["schedule.schedules:read"]
         _run("create", "--title", "still allowed", token=token)
 
     def test_token_issue_and_revoke(self, tables):

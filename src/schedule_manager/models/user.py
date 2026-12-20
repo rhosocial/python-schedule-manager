@@ -27,8 +27,13 @@ from .token import ApiToken, ApiTokenScope, generate_token, hash_token
 # Closed vocabulary: the SDK derives `scopes_supported` for the protected
 # resource document from `AuthSettings.required_scopes`, so values stored in
 # the database must come from this same set or the two drift apart.
-READ = "schedules:read"
-WRITE = "schedules:write"
+#
+# The namespace is `<app_id>.<resource>:<action>`, with the app id this service
+# publishes in its manifest.  The two must never diverge: a permission outside
+# the declared app id is refused when the manifest is built.
+APP_ID = "schedule"
+READ = f"{APP_ID}.schedules:read"
+WRITE = f"{APP_ID}.schedules:write"
 SCOPES: tuple[str, ...] = (READ, WRITE)
 DEFAULT_SCOPES: tuple[str, ...] = SCOPES
 
