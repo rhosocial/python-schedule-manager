@@ -11,16 +11,18 @@ import subprocess
 import sys
 
 import pytest
-
-from schedule_manager.models import ApiToken, Schedule, User
+from rhosocial.user.app.local.auth import (
+    list_user_access_tokens_async,
+    revoke_access_token_async,
+)
+from rhosocial.user.app.local.profile import update_identity_async
 
 VENV_PYTHON = sys.executable
 
 
 @pytest.fixture
-async def account(tables):
-    user, token = await User.open_account("cli-user", label="cli")
-    return user, token
+async def account(tables, accounts):
+    return await accounts.open_account("cli-user", label="cli")
 
 
 def _run(*args: str, token: str | None = None, expect_exit: int = 0, env_extra=None):
@@ -31,6 +33,20 @@ def _run(*args: str, token: str | None = None, expect_exit: int = 0, env_extra=N
         env["SCHEDULE_TOKEN"] = token
     if env_extra:
         env.update(env_extra)
+    # The subprocess must reach the same database as the fixture, including
+    # when the coordinates came from .env rather than the process environment.
+    from schedule_manager.config import get_db_config
+
+    database = get_db_config()
+    env.update(
+        {
+            "SCHEDULE_DB_HOST": database.host,
+            "SCHEDULE_DB_PORT": str(database.port),
+            "SCHEDULE_DB_NAME": database.database,
+            "SCHEDULE_DB_USER": database.username,
+            "SCHEDULE_DB_PASSWORD": database.password,
+        }
+    )
     result = subprocess.run(
         [VENV_PYTHON, "-m", "schedule_manager.cli", *args],
         capture_output=True,
@@ -45,9 +61,9 @@ def _run(*args: str, token: str | None = None, expect_exit: int = 0, env_extra=N
     if result.returncode != expect_exit:
         print(f"STDOUT: {result.stdout}", file=sys.stderr)
         print(f"STDERR: {result.stderr}", file=sys.stderr)
-    assert result.returncode == expect_exit, (
-        f"exit={result.returncode}, stderr={result.stderr}"
-    )
+    assert (
+        result.returncode == expect_exit
+    ), f"exit={result.returncode}, stderr={result.stderr}"
     return json.loads(result.stdout) if result.stdout.strip() else {}
 
 
@@ -75,33 +91,35 @@ class TestAuthentication:
         assert data["error"]["code"] == "UNAUTHENTICATED"
 
     def test_token_flag_works(self, tables, account):
-        _user, token = account
+        user, token = account
         data = _run("--token", token, "whoami")
         assert data["status"] == "ok"
-        assert data["data"]["username"] == "cli-user"
+        assert data["data"]["subject"] == str(user.id)
 
     async def test_revoked_token_is_rejected(self, tables, account):
         user, token = account
-        record = await ApiToken.query().where(ApiToken.c.user_id == user.id).one()
-        await user.revoke_token(record.id)
+        record = (await list_user_access_tokens_async(user.id))[0]
+        await revoke_access_token_async(record.id, user_id=user.id)
         data = _run("list", token=token, expect_exit=41)
         assert data["error"]["code"] == "UNAUTHENTICATED"
 
     async def test_deactivated_account_is_forbidden(self, tables, account):
         user, token = account
-        await user.close_account()
+        await update_identity_async(user, status="disabled")
         data = _run("list", token=token, expect_exit=41)
         assert data["status"] == "error"
 
     def test_token_file_is_read(self, tables, account, tmp_path):
-        _user, token = account
+        user, token = account
         path = tmp_path / "token"
         path.write_text(token, encoding="utf-8")
-        data = _run("whoami", expect_exit=0, env_extra={"SCHEDULE_TOKEN_FILE": str(path)})
-        assert data["data"]["username"] == "cli-user"
+        data = _run(
+            "whoami", expect_exit=0, env_extra={"SCHEDULE_TOKEN_FILE": str(path)}
+        )
+        assert data["data"]["subject"] == str(user.id)
 
     def test_token_file_precedence(self, tables, account, tmp_path):
-        _user, token = account
+        user, token = account
         path = tmp_path / "token"
         path.write_text(token, encoding="utf-8")
         data = _run(
@@ -109,7 +127,7 @@ class TestAuthentication:
             token="sm_wrong",
             env_extra={"SCHEDULE_TOKEN_FILE": str(path)},
         )
-        assert data["data"]["username"] == "cli-user"
+        assert data["data"]["subject"] == str(user.id)
 
     def test_missing_token_file_is_reported(self, tables):
         data = _run(
@@ -124,10 +142,10 @@ class TestAuthentication:
 
 class TestCommands:
     def test_whoami(self, tables, account):
-        _user, token = account
+        user, token = account
         data = _run("whoami", token=token)
-        assert data["data"]["username"] == "cli-user"
-        assert data["data"]["is_active"] is True
+        assert data["data"]["user_id"] == user.id
+        assert data["data"]["subject"] == str(user.id)
         assert "schedule.schedules:read" in data["data"]["scopes"]
         assert data["data"]["available_scopes"] == [
             "schedule.schedules:read",
@@ -195,7 +213,7 @@ class TestCommands:
             env={**os.environ, "SCHEDULE_TOKEN": token},
         )
         assert result.returncode == 0
-        assert "username:" in result.stdout
+        assert "subject:" in result.stdout
 
 
 # ── Isolation through the CLI ────────────────────────────────────────────────
@@ -203,106 +221,47 @@ class TestCommands:
 
 class TestCLIIsolation:
     @pytest.fixture
-    async def two_accounts(self, tables):
-        alice, alice_token = await User.open_account("alice", label="a")
-        bob, bob_token = await User.open_account("bob", label="b")
+    async def two_accounts(self, tables, accounts):
+        alice, alice_token = await accounts.open_account("alice", label="a")
+        bob, bob_token = await accounts.open_account("bob", label="b")
         return alice, alice_token, bob, bob_token
 
-    def test_list_is_scoped(self, tables, two_accounts, as_user):
-        alice, alice_token, bob, bob_token = two_accounts
-        with as_user(alice.id):
-            _run("create", "--title", "alice secret", token=alice_token)
-        with as_user(bob.id):
-            listed = _run("list", token=bob_token)
+    def test_list_is_scoped(self, tables, two_accounts):
+        _alice, alice_token, _bob, bob_token = two_accounts
+        _run("create", "--title", "alice secret", token=alice_token)
+        listed = _run("list", token=bob_token)
         assert listed["data"]["total"] == 0
 
-    def test_cross_user_get_is_not_found(self, tables, two_accounts, as_user):
-        alice, alice_token, bob, bob_token = two_accounts
-        with as_user(alice.id):
-            sid = _run("create", "--title", "alice secret", token=alice_token)["data"]["id"]
-        with as_user(bob.id):
-            data = _run("get", "--id", str(sid), token=bob_token, expect_exit=20)
+    def test_cross_user_get_is_not_found(self, tables, two_accounts):
+        _alice, alice_token, _bob, bob_token = two_accounts
+        sid = _run("create", "--title", "alice secret", token=alice_token)["data"]["id"]
+        data = _run("get", "--id", str(sid), token=bob_token, expect_exit=20)
         assert data["error"]["code"] == "NOT_FOUND"
 
-    def test_cross_user_update_leaves_the_row_alone(self, tables, two_accounts, as_user):
-        alice, alice_token, bob, bob_token = two_accounts
-        with as_user(alice.id):
-            sid = _run("create", "--title", "alice secret", token=alice_token)["data"]["id"]
-        with as_user(bob.id):
-            _run("update", "--id", str(sid), "--title", "hijacked", token=bob_token, expect_exit=20)
-        with as_user(alice.id):
-            got = _run("get", "--id", str(sid), token=alice_token)
+    def test_cross_user_update_leaves_the_row_alone(self, tables, two_accounts):
+        _alice, alice_token, _bob, bob_token = two_accounts
+        sid = _run("create", "--title", "alice secret", token=alice_token)["data"]["id"]
+        _run(
+            "update",
+            "--id",
+            str(sid),
+            "--title",
+            "hijacked",
+            token=bob_token,
+            expect_exit=20,
+        )
+        got = _run("get", "--id", str(sid), token=alice_token)
         assert got["data"]["title"] == "alice secret"
 
-    def test_cross_user_delete_leaves_the_row_alone(self, tables, two_accounts, as_user):
-        alice, alice_token, bob, bob_token = two_accounts
-        with as_user(alice.id):
-            sid = _run("create", "--title", "alice secret", token=alice_token)["data"]["id"]
-        with as_user(bob.id):
-            _run("delete", "--id", str(sid), token=bob_token, expect_exit=20)
-        with as_user(alice.id):
-            assert _run("get", "--id", str(sid), token=alice_token)["status"] == "ok"
+    def test_cross_user_delete_leaves_the_row_alone(self, tables, two_accounts):
+        _alice, alice_token, _bob, bob_token = two_accounts
+        sid = _run("create", "--title", "alice secret", token=alice_token)["data"]["id"]
+        _run("delete", "--id", str(sid), token=bob_token, expect_exit=20)
+        assert _run("get", "--id", str(sid), token=alice_token)["status"] == "ok"
 
-    def test_search_does_not_leak(self, tables, two_accounts, as_user):
-        alice, alice_token, bob, bob_token = two_accounts
-        with as_user(alice.id):
-            _run("create", "--title", "confidential", token=alice_token)
-        with as_user(bob.id):
-            found = _run("search", "--keyword", "confidential", token=bob_token)
+    def test_search_does_not_leak(self, tables, two_accounts):
+        _alice, alice_token, _bob, bob_token = two_accounts
+        _run("create", "--title", "confidential", token=alice_token)
+        found = _run("search", "--keyword", "confidential", token=bob_token)
         assert found["data"]["items"] == []
         assert found["data"]["has_more"] is False
-
-
-# ── Management commands ──────────────────────────────────────────────────────
-
-
-class TestManagement:
-    def test_user_open_prints_a_usable_token(self, tables):
-        opened = _run("user", "open", "--username", "fresh", "--label", "laptop")
-        token = opened["data"]["token"]
-        assert token.startswith("sm_")
-        assert _run("whoami", token=token)["data"]["username"] == "fresh"
-
-    def test_user_open_rejects_duplicate(self, tables):
-        _run("user", "open", "--username", "twice")
-        data = _run("user", "open", "--username", "twice", expect_exit=40)
-        assert data["error"]["code"] == "VALIDATION_ERROR"
-
-    def test_user_open_rejects_unknown_scope(self, tables):
-        data = _run("user", "open", "--username", "scoped", "--scope", "admin", expect_exit=40)
-        assert "unknown scope" in data["error"]["message"]
-
-    def test_restricted_scope_is_honoured(self, tables):
-        opened = _run(
-            "user", "open", "--username", "readonly", "--scope", "schedule.schedules:read"
-        )
-        token = opened["data"]["token"]
-        who = _run("whoami", token=token)
-        assert who["data"]["scopes"] == ["schedule.schedules:read"]
-        _run("create", "--title", "still allowed", token=token)
-
-    def test_token_issue_and_revoke(self, tables):
-        opened = _run("user", "open", "--username", "multi")
-        uid = opened["data"]["user_id"]
-        issued = _run("token", "issue", "--id", str(uid), "--label", "second")
-        second = issued["data"]["token"]
-        assert _run("whoami", token=second)["status"] == "ok"
-
-        _run("token", "revoke", "--token-id", str(issued["data"]["token_id"]))
-        _run("whoami", token=second, expect_exit=41)
-
-    def test_token_list_never_shows_a_token(self, tables):
-        opened = _run("user", "open", "--username", "listed")
-        listed = _run("token", "list", "--id", str(opened["data"]["user_id"]))
-        assert listed["data"]["total"] == 1
-        entry = listed["data"]["items"][0]
-        assert "token" not in entry
-        assert len(entry["token_hash_prefix"]) == 8
-        assert entry["revoked"] is False
-
-    def test_user_close_revokes_everything(self, tables):
-        opened = _run("user", "open", "--username", "closing")
-        token = opened["data"]["token"]
-        uid = opened["data"]["user_id"]
-        _run("user", "close", "--id", str(uid))
-        _run("whoami", token=token, expect_exit=41)

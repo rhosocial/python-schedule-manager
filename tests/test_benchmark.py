@@ -55,14 +55,15 @@ SEED = int(os.environ.get("SCHEDULE_BENCH_SEED", "20260928"))
 USERS = int(os.environ.get("SCHEDULE_BENCH_USERS", "8"))
 PER_USER = int(os.environ.get("SCHEDULE_BENCH_PER_USER", "200"))
 REQUESTS = int(os.environ.get("SCHEDULE_BENCH_REQUESTS", "300"))
-STEPS = [int(s) for s in os.environ.get("SCHEDULE_BENCH_STEPS", "1,4,8,16,32").split(",")]
+STEPS = [
+    int(s) for s in os.environ.get("SCHEDULE_BENCH_STEPS", "1,4,8,16,32").split(",")
+]
 POOL_MAX = int(os.environ.get("SCHEDULE_BENCH_POOL_MAX", "64"))
 # Each level of the connection sweep starts ``level`` server processes, so the
 # ceiling is practical rather than arbitrary: 32 processes means 32 cold starts
 # (connect + dialect introspection + DDL) against a remote database.
 CONN_STEPS = [
-    int(s)
-    for s in os.environ.get("SCHEDULE_BENCH_CONN_STEPS", "1,2,4,8,16").split(",")
+    int(s) for s in os.environ.get("SCHEDULE_BENCH_CONN_STEPS", "1,2,4,8,16").split(",")
 ]
 
 VENV_PYTHON = sys.executable
@@ -124,7 +125,6 @@ def report(line: str) -> None:
         pass
 
 
-
 def _free_port() -> int:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -173,7 +173,7 @@ class Server:
             env=env,
             stdout=self._log,
             stderr=self._log,
-            start_new_session=True,   # so the worker's children die with it
+            start_new_session=True,  # so the worker's children die with it
         )
         self._await_ready()
         return self
@@ -353,8 +353,14 @@ def test_connection_sweep(seeded):
             per_client = max(1, REQUESTS // level)
             workers = [
                 subprocess.Popen(
-                    [VENV_PYTHON, __file__, "client",
-                     str(port), token, str(per_client)],
+                    [
+                        VENV_PYTHON,
+                        __file__,
+                        "client",
+                        str(port),
+                        token,
+                        str(per_client),
+                    ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     env=os.environ,
@@ -396,7 +402,6 @@ def _pct(values: list[float], p: float) -> float:
     return ordered[index]
 
 
-
 # ── Worker scaling ──────────────────────────────────────────────────────────
 #
 # One uvicorn worker is one event loop on one core.  On a 16-core host that is
@@ -428,10 +433,14 @@ def test_worker_scaling(seeded):
     cast = cast[:concurrency]
 
     report(f"{'=' * 76}")
-    report(f"[work] workers x concurrency={concurrency} "
-           f"connection budget={budget} requests={REQUESTS}")
-    report(f"[work] {'workers':>8} {'conns':>7} {'req/s':>9} {'p50 ms':>8} "
-           f"{'p95 ms':>8} {'p99 ms':>8} {'max ms':>8} {'bad':>5}")
+    report(
+        f"[work] workers x concurrency={concurrency} "
+        f"connection budget={budget} requests={REQUESTS}"
+    )
+    report(
+        f"[work] {'workers':>8} {'conns':>7} {'req/s':>9} {'p50 ms':>8} "
+        f"{'p95 ms':>8} {'p99 ms':>8} {'max ms':>8} {'bad':>5}"
+    )
     report("-" * 76)
 
     for workers in WORKER_LEVELS:
@@ -444,8 +453,17 @@ def test_worker_scaling(seeded):
             per_client = max(5, REQUESTS // workers)
             procs = [
                 subprocess.Popen(
-                    [VENV_PYTHON, __file__, "client", str(port), token, str(per_client)],
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ,
+                    [
+                        VENV_PYTHON,
+                        __file__,
+                        "client",
+                        str(port),
+                        token,
+                        str(per_client),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=os.environ,
                 )
                 for token in cast
             ]
@@ -483,10 +501,20 @@ def test_worker_scaling(seeded):
 @pytest.fixture(scope="module")
 async def seeded():
     """Create the dataset: N identities with M schedules each, plus tokens."""
+    from rhosocial.user.app.local.auth import create_access_token_async
+    from rhosocial.user.app.local.migrations import run_migrations_async
+    from rhosocial.user.app.local.profile import create_user_async
+    from rhosocial.user.schema import drop_all_async
+
     from schedule_manager.config import configure_logging, get_db_config
-    from schedule_manager.db import close_pool, connection, create_pool
-    from schedule_manager.identity import reset_cli_user, set_cli_user
-    from schedule_manager.models import SCOPES, Schedule, User
+    from schedule_manager.db import (
+        close_pool,
+        connection,
+        create_pool,
+        identity_connection,
+    )
+    from schedule_manager.identity import set_cli_subject
+    from schedule_manager.models import SCOPES, Schedule
     from schedule_manager.schema import create_all, drop_all
 
     configure_logging()
@@ -498,31 +526,40 @@ async def seeded():
             await create_all(backend)
 
         identities = []
-        async with connection(pool):
-            for index in range(USERS):
-                user, token = await User.open_account(
-                    f"bench{index}_{SEED}", scopes=SCOPES, label=f"bench-{index}"
-                )
-                set_cli_user(user.id, token)
-                records = [
-                    Schedule(
-                        title=f"task-{index}-{n} {rng.choice(('alpha','beta','gamma'))}",
-                        description=f"seeded row {n} for identity {index}",
-                        priority=rng.randint(1, 5),
+        async with identity_connection(pool) as backend:
+            await drop_all_async(backend)
+            await run_migrations_async(backend)
+            async with connection(pool):
+                for index in range(USERS):
+                    user = await create_user_async(
+                        f"bench{index}_{SEED}", f"bench{index}_{SEED}@example.io"
                     )
-                    for n in range(PER_USER)
-                ]
-                await Schedule.bulk_create(records, batch_size=200)
-                identities.append(
-                    {
-                        "id": user.id,
-                        "ordinal": index,
-                        "token": token,
-                        "expected": PER_USER,
-                    }
-                )
+                    issued = await create_access_token_async(
+                        user, f"bench-{index}", scopes=SCOPES
+                    )
+                    token = issued.raw_token
+                    set_cli_subject(str(user.id), token)
+                    records = [
+                        Schedule(
+                            title=f"task-{index}-{n} {rng.choice(('alpha','beta','gamma'))}",
+                            description=f"seeded row {n} for identity {index}",
+                            priority=rng.randint(1, 5),
+                        )
+                        for n in range(PER_USER)
+                    ]
+                    await Schedule.bulk_create(records, batch_size=200)
+                    identities.append(
+                        {
+                            "id": user.id,
+                            "ordinal": index,
+                            "token": token,
+                            "expected": PER_USER,
+                        }
+                    )
 
-        print(f"\n[bench] seeded {USERS} identities x {PER_USER} schedules (seed={SEED})")
+        print(
+            f"\n[bench] seeded {USERS} identities x {PER_USER} schedules (seed={SEED})"
+        )
         yield identities
     finally:
         await close_pool(pool)
@@ -600,9 +637,7 @@ def _drive(
                 roll = local_rng.random()
                 started = time.perf_counter()
                 if roll < READ_SHARE * 0.5:
-                    status, payload = client.call(
-                        "list_schedules", {"page_size": 100}
-                    )
+                    status, payload = client.call("list_schedules", {"page_size": 100})
                     _check_response(counter, status, payload)
                     _assert_no_leak(counter, payload, who)
                     if isinstance(payload, dict):
@@ -619,16 +654,15 @@ def _drive(
                             )
                 elif roll < READ_SHARE * 0.7:
                     status, payload = client.call(
-                        "search_schedules", {"keyword": local_rng.choice(("alpha", "beta", "gamma"))}
+                        "search_schedules",
+                        {"keyword": local_rng.choice(("alpha", "beta", "gamma"))},
                     )
                     _check_response(counter, status, payload)
                     _assert_no_leak(counter, payload, who)
                 elif roll < READ_SHARE * 0.85:
                     # schedule 1 belongs to the first seeded identity, so every
                     # other caller must be refused.
-                    status, payload = client.call(
-                        "get_schedule", {"schedule_id": 1}
-                    )
+                    status, payload = client.call("get_schedule", {"schedule_id": 1})
                     _check_response(counter, status, payload, allow_not_found=True)
                     if isinstance(payload, dict) and "id" in payload:
                         # Schedule 1 belongs to the first seeded identity, so
@@ -636,15 +670,17 @@ def _drive(
                         # reading it is the expected outcome.
                         title = str(payload.get("title", ""))
                         parts = title.split("-")
-                        owner_of_row = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+                        owner_of_row = (
+                            int(parts[1])
+                            if len(parts) > 1 and parts[1].isdigit()
+                            else None
+                        )
                         if owner_of_row is not None and owner_of_row != who:
                             counter.leaks.append(
                                 f"identity {who} read schedule owned by {owner_of_row}"
                             )
                 elif roll < READ_SHARE * 0.9:
-                    status, payload = client.call(
-                        "whoami", {}
-                    )
+                    status, payload = client.call("whoami", {})
                     _check_response(counter, status, payload)
                     if isinstance(payload, dict) and payload.get("user_id") != owner:
                         counter.errors.append(
@@ -682,10 +718,14 @@ def test_concurrent_load(server, seeded):
     rng = random.Random(SEED)
 
     print(f"\n{'=' * 72}")
-    print(f"[bench] seed={SEED} identities={USERS} per_identity={PER_USER} "
-          f"pool_max={POOL_MAX} requests/level={REQUESTS}")
-    print(f"[bench] {'conc':>5} {'req/s':>9} {'p50 ms':>8} {'p95 ms':>8} "
-          f"{'p99 ms':>8} {'max ms':>8} {'2xx':>6} {'other':>6}")
+    print(
+        f"[bench] seed={SEED} identities={USERS} per_identity={PER_USER} "
+        f"pool_max={POOL_MAX} requests/level={REQUESTS}"
+    )
+    print(
+        f"[bench] {'conc':>5} {'req/s':>9} {'p50 ms':>8} {'p95 ms':>8} "
+        f"{'p99 ms':>8} {'max ms':>8} {'2xx':>6} {'other':>6}"
+    )
     print("-" * 72)
 
     results: list[LevelResult] = []
@@ -706,8 +746,10 @@ def test_concurrent_load(server, seeded):
         )
 
     print("-" * 72)
-    print(f"[bench] peak {max(r.throughput for r in results):.1f} req/s at "
-          f"concurrency {max(results, key=lambda r: r.throughput).concurrency}")
+    print(
+        f"[bench] peak {max(r.throughput for r in results):.1f} req/s at "
+        f"concurrency {max(results, key=lambda r: r.throughput).concurrency}"
+    )
 
     everything = Counter()
     for result in results:
@@ -735,9 +777,11 @@ def test_concurrent_load(server, seeded):
         total = payload.get("total")
         port_final[identity["ordinal"]] = total
         expected = PER_USER + writes_so_far.get(identity["ordinal"], 0)
-        print(f"[bench]   identity {identity['ordinal']:>2}: "
-              f"{PER_USER} seeded + {writes_so_far.get(identity['ordinal'], 0)} written "
-              f"= {expected}, server reports {total}")
+        print(
+            f"[bench]   identity {identity['ordinal']:>2}: "
+            f"{PER_USER} seeded + {writes_so_far.get(identity['ordinal'], 0)} written "
+            f"= {expected}, server reports {total}"
+        )
         if total != expected:
             everything.errors.append(
                 f"identity {identity['ordinal']} ended at {total}, expected {expected}"
@@ -751,15 +795,15 @@ def test_concurrent_load(server, seeded):
         f"inconsistencies under load ({len(everything.errors)}): "
         f"{everything.errors[:5]}"
     )
-    assert not any(code >= 500 for code in everything.status), (
-        f"server errors: {everything.status}"
-    )
-    assert set(everything.status) == {200}, (
-        f"expected only 200 under a valid token, got {everything.status}"
-    )
-    assert everything.refused > 0, (
-        "the cross-user path was never exercised — a green run would mean nothing"
-    )
+    assert not any(
+        code >= 500 for code in everything.status
+    ), f"server errors: {everything.status}"
+    assert set(everything.status) == {
+        200
+    }, f"expected only 200 under a valid token, got {everything.status}"
+    assert (
+        everything.refused > 0
+    ), "the cross-user path was never exercised — a green run would mean nothing"
     print("[bench] correctness held: no leakage, no 5xx, only 200")
 
 

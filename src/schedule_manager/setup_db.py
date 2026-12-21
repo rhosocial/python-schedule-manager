@@ -19,7 +19,7 @@ async def _async_main() -> None:
         async with connection(pool) as backend:
             tables = await create_all(backend)
         print(f"Tables {', '.join(tables)} ensured in database '{config.database}'.")
-        print("Next: schedule-manager user open --username <name>   (prints a token once)")
+        print("Next: provision accounts and tokens with rar-user (the identity application).")
     finally:
         await close_pool(pool)
 

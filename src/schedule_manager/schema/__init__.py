@@ -1,7 +1,10 @@
-"""PostgreSQL DDL for every table.
+"""PostgreSQL DDL for this service's own tables.
 
-Order matters: foreign keys are declared inline, so a referenced table has to
-exist before the one pointing at it.
+The identity tables (users, credentials, access tokens) belong to the identity
+application and are created by its own migrations; this service only reads
+them.  ``sm_schedules.user_id`` therefore carries no foreign key: a
+cross-application constraint would couple two schemas that are deliberately
+separate.
 
 Everything is ``IF NOT EXISTS``.  There is no migration path: the DDL is the
 schema, and a database carrying an older shape is not something this project
@@ -15,49 +18,32 @@ from typing import TYPE_CHECKING, Any
 from ._column import create_index, drop_table
 from .schedules import TABLE_NAME as SCHEDULES_TABLE
 from .schedules import create_table_expression as create_schedules_expression
-from .tokens import (
-    SCOPES_TABLE,
-    TOKENS_TABLE,
-    create_token_scopes_expression,
-    create_tokens_expression,
-)
-from .users import TABLE_NAME as USERS_TABLE
-from .users import create_table_expression as create_users_expression
 
 if TYPE_CHECKING:
     from rhosocial.activerecord.backend.impl.postgres.backend.async_backend import (
         AsyncPostgresBackend,
     )
 
-#: ``(table name, factory)`` in dependency order.  A referenced table has to
-#: exist before the one pointing at it.  Names come from the models, so renaming a
-#: table is a one-line change in the model and cannot half-apply here.
+#: ``(table name, factory)`` in dependency order.  Names come from the models,
+#: so renaming a table is a one-line change in the model.
 TABLE_EXPRESSIONS: tuple[tuple[str, Any], ...] = (
-    (USERS_TABLE, create_users_expression),
-    (TOKENS_TABLE, create_tokens_expression),
-    (SCOPES_TABLE, create_token_scopes_expression),
     (SCHEDULES_TABLE, create_schedules_expression),
 )
 
-#: Indexes are standalone statements — CREATE TABLE rejects inline ones.
-#:
-#: The index name is derived from the table name rather than written out, because
-#: an index name has to be unique per schema: PostgreSQL indexes live in one
-#: namespace shared by every table, so ``ix_api_tokens_user`` in a database that
-#: hosts another service's identically named table collides on creation and takes
-#: the whole ``create_all`` down with it.  Prefixing the table name reaches the
-#: same safety from the other direction.
+#: Indexes are standalone statements -- CREATE TABLE rejects inline ones.
+#: The name is derived from the table name because PostgreSQL indexes share one
+#: namespace per schema.
 INDEX_EXPRESSIONS = (
-    lambda d: create_index(d, f"ix_{TOKENS_TABLE}_user", TOKENS_TABLE, ["user_id"]),
-    lambda d: create_index(d, f"ix_{SCOPES_TABLE}_scope", SCOPES_TABLE, ["scope"]),
-    lambda d: create_index(d, f"ix_{SCHEDULES_TABLE}_user", SCHEDULES_TABLE, ["user_id"]),
+    lambda d: create_index(
+        d, f"ix_{SCHEDULES_TABLE}_user", SCHEDULES_TABLE, ["user_id"]
+    ),
 )
 
-#: Children before parents, so a foreign key never blocks its own drop.
-DROP_ORDER = (SCHEDULES_TABLE, SCOPES_TABLE, TOKENS_TABLE, USERS_TABLE)
+#: Only this service's tables; the identity application drops its own.
+DROP_ORDER = (SCHEDULES_TABLE,)
 
 
-async def create_all(backend: "AsyncPostgresBackend") -> list[str]:
+async def create_all(backend: AsyncPostgresBackend) -> list[str]:
     """Create every table and index if absent.  Returns the table names."""
     dialect = backend.dialect
     created: list[str] = []
@@ -69,8 +55,8 @@ async def create_all(backend: "AsyncPostgresBackend") -> list[str]:
     return created
 
 
-async def drop_all(backend: "AsyncPostgresBackend") -> None:
-    """Drop every table, children before parents."""
+async def drop_all(backend: AsyncPostgresBackend) -> None:
+    """Drop this service's tables."""
     dialect = backend.dialect
     for name in DROP_ORDER:
         await backend.execute(*drop_table(dialect, name).to_sql())

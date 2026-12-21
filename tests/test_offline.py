@@ -7,25 +7,17 @@ inspecting the SQL the ORM generates rather than by observing query results.
 
 from __future__ import annotations
 
+import ast
+from pathlib import Path
+
 import pytest
 from pydantic import ValidationError
 
 from schedule_manager.config import ServerConfig
 from schedule_manager.errors import Unauthenticated
-from schedule_manager.identity import current_user_id
-from schedule_manager.models import (
-    SCOPES,
-    ApiToken,
-    ApiTokenScope,
-    Schedule,
-    User,
-    UserScopedQuery,
-    generate_token,
-    hash_token,
-)
-from schedule_manager.models.user import validate_scopes
+from schedule_manager.identity import current_subject
+from schedule_manager.models import SCOPES, Schedule, UserScopedQuery
 from schedule_manager.schema import INDEX_EXPRESSIONS, TABLE_EXPRESSIONS
-
 
 # ── Identity context ─────────────────────────────────────────────────────────
 
@@ -33,28 +25,20 @@ from schedule_manager.schema import INDEX_EXPRESSIONS, TABLE_EXPRESSIONS
 class TestIdentityContext:
     def test_raises_without_context(self):
         with pytest.raises(Unauthenticated):
-            current_user_id()
+            current_subject()
 
     def test_returns_bound_cli_user(self, as_user):
         with as_user(42):
-            assert current_user_id() == 42
+            assert current_subject() == "42"
 
     def test_context_is_scoped(self, as_user):
         with as_user(1):
-            assert current_user_id() == 1
+            assert current_subject() == "1"
         with pytest.raises(Unauthenticated):
-            current_user_id()
+            current_subject()
 
     def test_schedules_table_is_scoped(self):
         assert Schedule.__query_class__ is UserScopedQuery
-
-    def test_user_table_is_not_scoped(self):
-        """Management reads cross users; see the model module docstring."""
-        assert User.__query_class__ is not UserScopedQuery
-
-    def test_token_table_is_not_scoped(self):
-        assert ApiToken.__query_class__ is not UserScopedQuery
-        assert ApiTokenScope.__query_class__ is not UserScopedQuery
 
 
 # ── Generated SQL ────────────────────────────────────────────────────────────
@@ -71,12 +55,6 @@ class TestGeneratedSQL:
         with as_user(7):
             sql = Schedule.unscoped().to_sql()[0]
         assert "user_id" not in sql
-
-    def test_user_table_has_no_user_filter(self, offline_backend, as_user):
-        with as_user(7):
-            sql = User.query().to_sql()[0]
-        assert "user_id" not in sql
-        assert '"sm_users"' in sql
 
     def test_soft_delete_filter_survives_scoping(self, offline_backend, as_user):
         with as_user(7):
@@ -113,57 +91,29 @@ class TestOwnershipOnInsert:
     def test_user_id_is_forced(self, as_user):
         with as_user(5):
             data = Schedule(title="t").prepare_save_data(
-                {"title": "t", "user_id": 999}, is_new=True
+                {"title": "t", "user_id": "999"}, is_new=True
             )
-        assert data["user_id"] == 5
+        assert data["user_id"] == "5"
 
     def test_update_also_forces_user_id(self, as_user):
         """Ownership cannot be transferred by passing a different user_id."""
         with as_user(5):
             data = Schedule(title="t").prepare_save_data(
-                {"title": "t2", "user_id": 999}, is_new=False
+                {"title": "t2", "user_id": "999"}, is_new=False
             )
-        assert data["user_id"] == 5
+        assert data["user_id"] == "5"
 
     def test_constructs_without_user_id(self):
         """Tools build Schedule(title=...) and let the mixin supply the owner."""
-        assert Schedule(title="no owner").user_id == 0
+        assert Schedule(title="no owner").user_id == ""
 
 
 # ── Tokens and scopes ────────────────────────────────────────────────────────
 
 
-class TestTokenHelpers:
-    def test_generate_returns_plaintext_and_digest(self):
-        plaintext, digest = generate_token()
-        assert plaintext.startswith("sm_")
-        assert digest == hash_token(plaintext)
-        assert plaintext not in digest
-
-    def test_tokens_are_unique(self):
-        assert len({generate_token()[0] for _ in range(50)}) == 50
-
-    def test_hash_is_stable(self):
-        assert hash_token("sm_abc") == hash_token("sm_abc")
-        assert hash_token("sm_abc") != hash_token("sm_abd")
-
+class TestScopeVocabulary:
     def test_scope_vocabulary(self):
         assert SCOPES == ("schedule.schedules:read", "schedule.schedules:write")
-
-    def test_validate_scopes_normalises(self):
-        assert validate_scopes(
-            ["schedule.schedules:read", " schedule.schedules:read ", ""]
-        ) == ("schedule.schedules:read",)
-
-    def test_validate_scopes_rejects_unknown(self):
-        with pytest.raises(ValueError, match="unknown scope"):
-            validate_scopes(["schedule.schedules:delete"])
-
-    def test_empty_scope_set_is_allowed(self):
-        assert validate_scopes([]) == ()
-
-
-# ── DDL ──────────────────────────────────────────────────────────────────────
 
 
 class TestDDL:
@@ -173,53 +123,11 @@ class TestDDL:
             for _name, factory in TABLE_EXPRESSIONS
         ]
 
-    def test_four_tables_in_dependency_order(self, offline_backend):
+    def test_the_service_owns_only_its_schedule_table(self, offline_backend):
         joined = " ".join(self._sql(offline_backend))
-        assert '"sm_users"' in joined
-        assert '"sm_api_tokens"' in joined
-        assert '"sm_api_token_scopes"' in joined
         assert '"sm_schedules"' in joined
-        # sm_users must be created before anything that references it
-        assert joined.index('"sm_users"') < joined.index('"sm_api_tokens"')
-        assert joined.index('"sm_api_tokens"') < joined.index('"sm_schedules"')
-
-    def test_every_table_is_namespaced(self, offline_backend):
-        """The prefix is what keeps this out of another service's way.
-
-        Asserted explicitly because the failure is invisible until it happens:
-        a table created without the prefix works perfectly well right up until a
-        second service in the same database creates one with the same name.
-        """
-        for sql in self._sql(offline_backend):
-            table = sql.split("IF NOT EXISTS ", 1)[1].split(" ", 1)[0].strip('"')
-            assert table.startswith("sm_"), table
-
-    def test_all_statements_are_idempotent(self, offline_backend):
-        for sql in self._sql(offline_backend):
-            assert "IF NOT EXISTS" in sql
-
-    def test_schedules_user_id_is_restricted(self, offline_backend):
-        sql = [s for s in self._sql(offline_backend) if '"sm_schedules"' in s][0]
-        assert 'REFERENCES "sm_users"("id") ON DELETE RESTRICT' in sql
-        assert '"user_id" INTEGER NOT NULL' in sql
-
-    def test_token_scopes_cascade_but_token_user_restricts(self, offline_backend):
-        sql = " ".join(self._sql(offline_backend))
-        assert 'REFERENCES "sm_api_tokens"("id") ON DELETE CASCADE' in sql
-        assert 'REFERENCES "sm_users"("id") ON DELETE RESTRICT' in sql
-
-    def test_scope_table_composite_primary_key(self, offline_backend):
-        sql = [s for s in self._sql(offline_backend) if '"sm_api_token_scopes"' in s][0]
-        assert 'PRIMARY KEY ("api_token_id", "scope")' in sql
-
-    def test_token_digest_is_unique(self, offline_backend):
-        sql = [s for s in self._sql(offline_backend) if '"sm_api_tokens"' in s][0]
-        assert '"token_hash" CHAR(64) NOT NULL UNIQUE' in sql
-
-    def test_no_token_column_anywhere(self, offline_backend):
-        """Only the digest is persisted; there must be no plaintext column."""
-        joined = " ".join(self._sql(offline_backend))
-        assert '"token"' not in joined
+        assert "sm_users" not in joined
+        assert "sm_api_tokens" not in joined
 
     def test_indexes_are_standalone(self, offline_backend):
         for factory in INDEX_EXPRESSIONS:
@@ -229,9 +137,10 @@ class TestDDL:
 
     def test_schedule_index_exists(self, offline_backend):
         names = " ".join(
-            factory(offline_backend.dialect).to_sql()[0] for factory in INDEX_EXPRESSIONS
+            factory(offline_backend.dialect).to_sql()[0]
+            for factory in INDEX_EXPRESSIONS
         )
-        assert 'ix_sm_schedules_user' in names
+        assert "ix_sm_schedules_user" in names
 
 
 # ── Model validation (no database) ────────────────────────────────────────────
@@ -240,11 +149,11 @@ class TestDDL:
 class TestScheduleValidation:
     def test_empty_title_rejected(self):
         with pytest.raises(ValidationError, match="title must not be empty"):
-            Schedule(title="", user_id=1)
+            Schedule(title="", user_id="1")
 
     def test_whitespace_title_rejected(self):
         with pytest.raises(ValidationError, match="title must not be empty"):
-            Schedule(title="   ", user_id=1)
+            Schedule(title="   ", user_id="1")
 
     def test_invalid_status_rejected(self):
         with pytest.raises(ValidationError, match="status must be one of"):
@@ -268,7 +177,7 @@ class TestScheduleValidation:
         with pytest.raises(ValidationError, match="start_time must be before due_time"):
             Schedule(
                 title="Test",
-                user_id=1,
+                user_id="1",
                 start_time=datetime(2026, 12, 31, tzinfo=tzutc()),
                 due_time=datetime(2026, 1, 1, tzinfo=tzutc()),
             )
@@ -277,7 +186,7 @@ class TestScheduleValidation:
         assert Schedule(title="  Hello  ").title == "Hello"
 
     def test_defaults(self):
-        s = Schedule(title="Test", user_id=1)
+        s = Schedule(title="Test", user_id="1")
         assert s.status == "pending"
         assert s.priority == 3
         assert s.tags == []
@@ -302,15 +211,6 @@ class TestMaliciousInput:
     def test_rrule_injection_rejected(self):
         with pytest.raises(ValidationError):
             Schedule(title="T", rrule="FREQ=BAD;EVIL=true")
-
-
-class TestUserValidation:
-    def test_username_required(self):
-        with pytest.raises(ValidationError):
-            User()
-
-    def test_defaults_active(self):
-        assert User(username="alice").is_active is True
 
 
 class TestServerConfig:
@@ -352,3 +252,100 @@ class TestServerConfig:
         cfg = ServerConfig(public_url="http://[::1]:8000")
         assert cfg.hostname == "::1"
         assert cfg.is_loopback is True
+
+
+class TestIdentitySystemSelection:
+    """The identity system is a deployment choice with one implementation each."""
+
+    def test_agentplane_mode_selects_the_jwt_source(self, monkeypatch):
+        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", "agentplane")
+        monkeypatch.setenv("SCHEDULE_OAUTH_ISSUER", "https://issuer.example")
+        from schedule_manager.credentials import (
+            AgentplaneTokenSource,
+            selected_source,
+        )
+
+        assert isinstance(selected_source(None), AgentplaneTokenSource)
+
+    def test_local_mode_selects_the_database_source(self, monkeypatch):
+        monkeypatch.delenv("SCHEDULE_IDENTITY_SYSTEM", raising=False)
+        from schedule_manager.credentials import LocalAccessTokenSource, selected_source
+
+        assert isinstance(selected_source(None), LocalAccessTokenSource)
+
+    def test_the_identity_pool_is_read_at_verification_time(self):
+        """The server's lifespan creates the pool after the factory runs."""
+        from schedule_manager.credentials import LocalAccessTokenSource, selected_source
+
+        current = {"pool": None}
+        source = selected_source(pool_provider=lambda: current["pool"])
+        assert isinstance(source, LocalAccessTokenSource)
+        assert source._pool() is None
+        marker = object()
+        current["pool"] = marker
+        assert source._pool() is marker
+
+    def test_an_unknown_identity_system_is_refused(self, monkeypatch):
+        from rhosocial.activerecord.backend.errors import DatabaseError
+
+        from schedule_manager.config import (
+            get_identity_system,
+        )
+
+        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", "keycloak")
+        with pytest.raises(DatabaseError, match="not a registered identity"):
+            get_identity_system()
+
+
+# ── Deployment boundary ──────────────────────────────────────────────────────
+
+
+class TestDeploymentImports:
+    """An ``agentplane`` deployment does not install the bundled identity app.
+
+    ``db.py`` and ``credentials.py`` sit on the import path of every
+    deployment, so a module-level ``rhosocial.user`` import would make the
+    service unimportable without the identity package.  Only ``local`` mode
+    needs it, and there it is imported inside the function that uses it.
+
+    Parsed with ``ast`` rather than imported: the assertion is about what runs
+    at import time, not about what a module happens to reference.
+    """
+
+    MODULES = ("credentials.py", "db.py")
+
+    @staticmethod
+    def _eager_imports(tree: ast.Module):
+        """The imports that execute when the module is imported.
+
+        Function bodies are deferred, and ``if TYPE_CHECKING:`` blocks never
+        run, so both are pruned; anything else left at module scope is eager.
+        """
+        pending = list(tree.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if (
+                isinstance(node, ast.If)
+                and isinstance(node.test, ast.Name)
+                and node.test.id == "TYPE_CHECKING"
+            ):
+                continue
+            if isinstance(node, ast.ImportFrom):
+                yield node.module or ""
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    yield alias.name
+            pending.extend(ast.iter_child_nodes(node))
+
+    @pytest.mark.parametrize("name", MODULES)
+    def test_no_eager_identity_import(self, name):
+        path = Path(__file__).resolve().parents[1] / "src" / "schedule_manager" / name
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        eager = [
+            module
+            for module in self._eager_imports(tree)
+            if module == "rhosocial.user" or module.startswith("rhosocial.user.")
+        ]
+        assert eager == []

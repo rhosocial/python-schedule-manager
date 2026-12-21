@@ -4,11 +4,11 @@ Identity arrives as a bearer token in the ``Authorization`` header.  The SDK's
 ``AuthContextMiddleware`` verifies it before any tool runs and publishes the
 result on a request-scoped ContextVar, so tools never see a token and never
 take an identity argument — ``Schedule``'s query class reads the verified
-subject through :func:`schedule_manager.identity.current_user_id`.
+subject through :func:`schedule_manager.identity.current_subject`.
 
-No MCP tool may enumerate across users.  ``User`` and ``ApiToken`` are not
-user-scoped models (management code needs cross-user reads), so exposing them
-as tools would be a full user dump.
+No MCP tool may enumerate across users.  The identity application's account
+and token models are not user-scoped (its own management code needs cross-user
+reads), so exposing them as tools would be a full user dump.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ import logging
 import os
 import sys
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from datetime import datetime
 from typing import Any
 
@@ -34,13 +35,17 @@ from .auth import (
     parse_bearer,
     publish_resolved,
 )
-from .config import configure_logging, get_server_config
-from .credentials import SdkTokenVerifier
-from .db import close_pool, connection, create_pool
-from .errors import ScheduleManagerError
-from .identity import current_user_id
+from .config import configure_logging, get_identity_system, get_server_config
+from .credentials import LocalAccessTokenSource, SdkTokenVerifier, selected_source
+from .db import (
+    close_pool,
+    connection,
+    create_identity_pool,
+    create_pool,
+)
+from .identity import current_subject
 from .manifest import ScheduleManifest
-from .models import SCOPES, Schedule, User
+from .models import SCOPES, Schedule
 from .schema import create_all
 
 MCP_PATH = ScheduleManifest.MCP_PATH
@@ -65,6 +70,7 @@ DRAIN_CEILING_BYTES = 4 * 1024 * 1024
 
 log = logging.getLogger(__name__)
 
+
 class _ProcessState:
     """Holds the process's connection pool, set by the lifespan.
 
@@ -80,13 +86,23 @@ class _ProcessState:
     ``build_server``, and neither holds a reference to the other.
     """
 
-    __slots__ = ("pool",)
+    __slots__ = ("identity_pool", "pool")
 
     def __init__(self) -> None:
         self.pool: Any = None
+        #: The identity application's pool. Distinct from :attr:`pool`: its
+        #: tables belong to another application and are only read.
+        self.identity_pool: Any = None
 
 
 STATE = _ProcessState()
+
+
+def credential_source():
+    """The credential check of the deployment's identity system."""
+    # Read at verification time: the lifespan creates the pool after this
+    # factory has already run.
+    return selected_source(pool_provider=lambda: STATE.identity_pool)
 
 
 def auto_migrate() -> bool:
@@ -128,6 +144,11 @@ def _schedule_to_dict(s: Schedule) -> dict:
 async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
     configure_logging()
     STATE.pool = await create_pool()
+    # The identity database is only read by the local credential check; in
+    # agentplane mode the JWT is verified locally against its JWKS.
+    STATE.identity_pool = (
+        await create_identity_pool() if get_identity_system() == "local" else None
+    )
     try:
         if not auto_migrate():
             # Several instances booting at once would otherwise all issue
@@ -140,6 +161,7 @@ async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
         yield {}
     finally:
         await close_pool(STATE.pool)
+        await close_pool(STATE.identity_pool)
 
 
 class _ScopeEnforcement:
@@ -169,10 +191,14 @@ class _ScopeEnforcement:
     :data:`HEALTH_PATH`).
     """
 
-    def __init__(self, app, resource_url: str) -> None:
+    def __init__(
+        self, app, resource_url: str, source: LocalAccessTokenSource | None = None
+    ) -> None:
         self.app = app
         self.resource_url = resource_url.rstrip("/")
         self._manifest = ScheduleManifest.build(self.resource_url)
+        # No pool means no credential can resolve; tests rely on that default.
+        self.source = source or LocalAccessTokenSource()
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
@@ -215,51 +241,36 @@ class _ScopeEnforcement:
             payload = None
 
         reset = None
-        # The connection is held across the downstream call, not just across the
-        # lookup below.  ``pool.connection()`` reuses an already-open context, so
-        # _PooledConnectionMiddleware (which every request needs anyway) picks this
-        # one up instead of borrowing a second.  That second borrow was costing a
-        # full ``SELECT 1`` liveness probe — a whole extra round trip on a
-        # remote database — for a connection the request was going to take anyway.
-        async with AsyncExitStack() as stack:
-            if required := self._required_scope(payload):
-                header = _header(scope, "authorization")
-                token = parse_bearer(header)
-                if not token:
-                    # No credential at all: let the SDK answer 401.
-                    await self.app(scope, _replay(messages, receive), send)
+        # The identity source opens its own read-only connection to the
+        # identity database and closes it before returning, so nothing from
+        # that schema is held across the downstream call.
+        if required := self._required_scope(payload):
+            header = _header(scope, "authorization")
+            token = parse_bearer(header)
+            if not token:
+                # No credential at all: let the SDK answer 401.
+                await self.app(scope, _replay(messages, receive), send)
+                return
+
+            principal = await self.source.verify(token)
+
+            if principal is not None:
+                if required not in principal.scopes:
+                    await self._send_scope_error(send, required)
                     return
 
-                await stack.enter_async_context(connection(pool))
-                record = None
-                try:
-                    record = await User.resolve_token(token)
-                    # ARRAY_AGG over zero rows is NULL, not an empty list.
-                    granted = tuple(record.scope_list or ())
-                except ScheduleManagerError:
-                    # Present but unusable — unknown, revoked, expired, or the
-                    # account is closed.  Delegating keeps every invalid-credential
-                    # response in the SDK's hands; answering 403 here would both
-                    # misreport the cause and bypass its 401 challenge.
-                    record = None
+                # The SDK is about to ask the verifier about this same token.
+                # Hand over what we just resolved so it does not look it up
+                # again.  Only successes are published: a failure must still be
+                # answered by the SDK, and the memo must never outlive this
+                # request.
+                reset = publish_resolved(token, principal)
 
-                if record is not None:
-                    if required not in granted:
-                        await self._send_scope_error(send, required)
-                        return
-
-                    # The SDK is about to ask the verifier about this same token.
-                    # Hand over what we just resolved so it does not look it up
-                    # again.  Only successes are published: a failure must still
-                    # be answered by the SDK, and the memo must never outlive this
-                    # request.
-                    reset = publish_resolved(token, record)
-
-            try:
-                await self.app(scope, _replay(messages, receive), send)
-            finally:
-                if reset is not None:
-                    clear_resolved(reset)
+        try:
+            await self.app(scope, _replay(messages, receive), send)
+        finally:
+            if reset is not None:
+                clear_resolved(reset)
 
     async def _drain_refusal(self, receive, too_large: _BodyTooLarge) -> None:
         """Read out a body that was refused for being too large.
@@ -378,7 +389,9 @@ class _ScopeEnforcement:
             except Exception as exc:
                 log.warning("readiness check failed: %s", exc)
         await _send_json(
-            send, 200 if healthy else 503, {"status": "ok" if healthy else "unavailable"}
+            send,
+            200 if healthy else 503,
+            {"status": "ok" if healthy else "unavailable"},
         )
 
 
@@ -516,7 +529,6 @@ class _PooledConnectionMiddleware(ServerMiddleware):
             return await call_next(ctx)
 
 
-
 def build_server() -> MCPServer:
     """Construct the server with authentication wired in."""
     server_config = get_server_config()
@@ -530,17 +542,14 @@ def build_server() -> MCPServer:
         ),
         lifespan=lifespan,
         middleware=[_PooledConnectionMiddleware()],
-        token_verifier=SdkTokenVerifier(
-            # The SDK verifies from its own authentication layer, outside the
-            # request middleware, so the verifier needs the pool and a way into
-            # a connection scope.  Injected rather than imported: this module
-            # imports `credentials`, so importing back would be a cycle.
-            pool=lambda: STATE.pool,
-            connection=connection,
-        ),
+        token_verifier=SdkTokenVerifier(credential_source()),
         auth=AuthSettings(
             issuer_url=server_config.public_url,
             resource_server_url=server_config.public_url,
+            # The credential is an opaque token of the identity system, not a
+            # JWT with an audience claim: the verifier is the only thing that
+            # decides whether it is valid.
+            validate_token_resource=False,
             # Left empty on purpose: the SDK enforces these globally, which would
             # make every scope all-or-nothing.  _ScopeEnforcement checks per
             # tool instead, so a read-only token can still read.
@@ -561,15 +570,16 @@ async def whoami() -> dict:
     operating on the right account.
     """
     token = get_access_token()
-    user = await User.find_one(current_user_id())
+    expires_at = token.expires_at if token else None
+    if isinstance(expires_at, (int, float)):
+        expires_at = datetime.fromtimestamp(expires_at, timezone.utc).isoformat()
+    elif expires_at is not None:
+        expires_at = expires_at.isoformat()
     return {
-        "user_id": user.id,
-        "username": user.username,
+        "user_id": current_subject(),
         "client_id": token.client_id if token else None,
         "scopes": list(token.scopes) if token else [],
-        "expires_at": token.expires_at.isoformat()
-        if token and token.expires_at
-        else None,
+        "expires_at": expires_at,
     }
 
 
@@ -810,7 +820,7 @@ def build_asgi_app():
             allowed_origins=server_config.effective_allowed_origins(),
         ),
     )
-    return _ScopeEnforcement(inner, server_config.public_url)
+    return _ScopeEnforcement(inner, server_config.public_url, credential_source())
 
 
 def run_server() -> None:

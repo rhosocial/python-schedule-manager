@@ -16,24 +16,28 @@ user that token resolves to.
 
 ```
 src/schedule_manager/
-├── config.py       # DB + server + token configuration (env vars, .env fallback)
-├── db.py           # shared backend wiring — see the note below
-├── errors.py       # Unauthenticated / AccountClosed / UsernameTaken
-├── identity.py     # current_user_id(): the only place identity is read
-├── auth.py         # SDK TokenVerifier, a thin adapter over User.resolve_token
-├── models/         # ActiveRecord models
-│   ├── base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin
-│   ├── user.py     # User + UserAccountMixin
-│   ├── token.py    # ApiToken + ApiTokenScope
-│   └── schedule.py # Schedule
-├── schema/         # hand-written PostgreSQL DDL (IF NOT EXISTS; no migrations)
-│   ├── _column.py  # column() / create_index() helpers
-│   ├── users.py  tokens.py  schedules.py
-│   └── __init__.py # create_all() / drop_all()
-├── mcp_server.py   # Streamable HTTP MCP server
-├── cli.py          # CLI entry point
-└── setup_db.py     # schema bootstrap
+??? config.py       # DB, identity DB, server and token configuration (env vars, .env fallback)
+??? db.py           # two pools: this service's tables and the identity application's
+??? errors.py       # domain exceptions
+??? identity.py     # current_subject(): the only place identity is read
+??? auth.py         # per-tool scope table + one-resolution-per-request memo
+??? credentials.py  # credential source for the selected identity system
+??? scopes.py       # the closed scope vocabulary, defined once
+??? models/
+?   ??? base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin
+?   ??? schedule.py # Schedule
+??? schema/         # hand-written PostgreSQL DDL (IF NOT EXISTS; no migrations)
+?   ??? _column.py  # column() / create_index() helpers
+?   ??? schedules.py
+?   ??? __init__.py # create_all() / drop_all()
+??? mcp_server.py   # Streamable HTTP MCP server
+??? cli.py          # CLI entry point
+??? setup_db.py     # schema bootstrap
 ```
+
+The identity tables (users, credentials, access tokens) belong to the identity
+application and are created by its own migrations. This service connects to the
+identity database read-only and never creates, migrates or writes those tables.
 
 ## Hard rules
 
@@ -44,57 +48,47 @@ cross-user data leak.
    anywhere. It comes from the bearer token, resolved at the start of each
    operation.
 
-2. **No MCP tool may enumerate across users.** `User` and `ApiToken` are
-   deliberately *not* user-scoped models, because management commands need
-   cross-user reads. Exposing them as tools would be a full user dump. The same
-   applies to `Schedule.unscoped()`.
+2. **No MCP tool may enumerate across users.** The identity application's
+   models are deliberately *not* user-scoped, because its own management
+   commands need cross-user reads. They must never be exposed as tools here.
+   The same applies to `Schedule.unscoped()`.
 
-3. **Do not query `sm_schedules`, `sm_users`, `sm_api_tokens` or
-   `sm_api_token_scopes` with `CTEQuery`, `SetOperationQuery` or
+3. **Do not query `sm_schedules` with `CTEQuery`, `SetOperationQuery` or
    `backend.execute`.** Those bypass `Model.query()` and are the only path that
-   can miss the user filter. There is no hand-written SQL in the application at
-   all — the schema is assembled in `schema/` — so this rule has nothing to route
-   around.
+   can miss the user filter. The identity tables are read only through the
+   identity application's own credential helper, never by ad-hoc SQL.
 
 4. **Scopes are enforced per tool, not globally.** `AuthSettings.required_scopes`
-   is deliberately empty — the SDK's requirement is all-or-nothing, which would
+   is deliberately empty -- the SDK's requirement is all-or-nothing, which would
    lock a read-only token out of reads too. The check lives in
    `_ScopeEnforcement` at the ASGI layer, because only there can a 403 be
    produced; a `ServerMiddleware` would surface as a JSON-RPC error under a 200.
    A token that cannot be resolved is passed through untouched so the SDK owns
-   every 401. The scope vocabulary is defined **once**, in `models/user.py`.
+   every 401. The scope vocabulary is defined **once**, in `scopes.py`.
 
-5. **`sm_api_tokens` stores only a SHA-256 digest.** There is no plaintext
-   column and none may be added. Tokens are 256-bit random secrets, so a slow
-   password hash buys nothing; if a token is ever given a low entropy, revisit
-   that.
+5. **This service stores no credential.** Accounts, password hashes, sessions
+   and access-token digests belong to the identity application. Do not add a
+   user, password or token column here.
 
-6. **Use `db.create_pool()` and `db.connection()`, not `Model.configure()`.**
-   `Model.configure()` is per-class and opens a separate connection for each
-   model it is called on, so a transaction opened through one model does not
-   cover statements issued through another. A single shared connection is not
-   the answer either — concurrent requests would interleave on it. The pool
-   publishes the backend on a ContextVar that `Model.backend()` reads before
-   `__backend__`, so every model resolves to the same connection inside the
-   context while different tasks get different connections.
+6. **Use `db.create_pool()` / `db.connection()` for domain data and
+   `db.create_identity_pool()` / `db.identity_connection()` for identity reads,
+   not `Model.configure()`.** `Model.configure()` is per-class and opens a
+   separate connection for each model, so a transaction opened through one model
+   does not cover statements issued through another. The pool publishes the
+   backend on a ContextVar that `Model.backend()` reads before `__backend__`.
 
-7. **Management commands need no token.** `user open` provisions the first
-   token, so requiring one would be circular. `user` and `token` are authorised
-   by local access — whoever can run the process already holds the database
-   credentials in its environment. They must never be exposed over the network.
+7. **Account and token management is the identity application's job.** Use
+   `rar-user` against the identity database; this CLI only authenticates a
+   caller and manages that caller's schedules.
 
-8. **Tokens are opaque, not JWT.** They are bound to this service by
-   construction, so there is no `aud` confusion to guard against, and revocation
-   is immediate. There is no client-supplied identity assertion to validate.
+8. **The identity system is chosen at deployment.** `SCHEDULE_IDENTITY_SYSTEM`
+   is `local` (opaque access tokens) or `agentplane` (Keycloak JWTs); never a
+   per-request header or argument, and never a second user store.
 
-9. **Every table is prefixed `sm_`.** The database may be shared with other
-   services, and `users` / `schedules` are names another service will also want.
-   A table name is declared once, on the model (`__table_name__`); `schema/`
-   reads it back with `Model.table_name()` rather than repeating the string, and
-   index names are derived from the table name for the same reason — PostgreSQL
-   puts every index in one namespace, so a colliding index name takes down the
-   whole `create_all`. Adding a table without the prefix is a cross-service
-   outage waiting for someone else's deploy.
+9. **Every table this service owns is prefixed `sm_`.** The database may be
+   shared with other services. A table name is declared once, on the model
+   (`table_name()`); index names are derived from it because PostgreSQL puts
+   every index in one namespace.
 
 ## Rules
 

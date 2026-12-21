@@ -98,7 +98,6 @@ def configure_logging() -> None:
         root.addFilter(quiet)
 
 
-
 def _require(names: tuple[str, ...], *, what: str) -> None:
     missing = [name for name in names if not os.environ.get(name)]
     if missing:
@@ -125,6 +124,105 @@ def get_db_config() -> PostgresConnectionConfig:
     )
 
 
+# ── Identity system ─────────────────────────────────────────────────────────
+
+#: Identity systems this deployment can select.  ``local`` is the bundled
+#: self-contained system; ``agentplane`` is the Keycloak-backed one.
+SUPPORTED_IDENTITY_SYSTEMS = ("local", "agentplane")
+
+IDENTITY_DB_ENV_VARS = (
+    "SCHEDULE_IDENTITY_DB_HOST",
+    "SCHEDULE_IDENTITY_DB_PORT",
+    "SCHEDULE_IDENTITY_DB_NAME",
+    "SCHEDULE_IDENTITY_DB_USER",
+    "SCHEDULE_IDENTITY_DB_PASSWORD",
+)
+
+
+def get_identity_system() -> str:
+    """The identity system this deployment selected.
+
+    Chosen once at deployment, never from a request header or a tool argument.
+    ``local`` verifies the opaque access tokens of the bundled identity app;
+    ``agentplane`` verifies Keycloak-issued JWTs.
+    """
+    _ensure_env_loaded()
+    selected = (os.environ.get("SCHEDULE_IDENTITY_SYSTEM") or "local").strip()
+    if selected not in SUPPORTED_IDENTITY_SYSTEMS:
+        raise DatabaseError(
+            f"SCHEDULE_IDENTITY_SYSTEM={selected!r} is not a registered identity "
+            f"system; choose one of: {', '.join(SUPPORTED_IDENTITY_SYSTEMS)}"
+        )
+    return selected
+
+
+def get_oauth_issuer() -> str:
+    """The authorization server trusted in ``agentplane`` mode.
+
+    Required there and ignored in ``local`` mode: a JWT verifier that does not
+    know whose signatures it trusts accepts anyone's.
+    """
+    _ensure_env_loaded()
+    issuer = (os.environ.get("SCHEDULE_OAUTH_ISSUER") or "").strip()
+    if not issuer:
+        raise DatabaseError(
+            "SCHEDULE_OAUTH_ISSUER is required when "
+            "SCHEDULE_IDENTITY_SYSTEM=agentplane"
+        )
+    return issuer
+
+
+def get_oauth_jwks_uri() -> str:
+    """The issuer's JWKS endpoint.
+
+    Keycloak publishes it under ``protocol/openid-connect/certs``; the path is
+    derived from the issuer when SCHEDULE_OAUTH_JWKS_URI is unset.
+    """
+    _ensure_env_loaded()
+    configured = (os.environ.get("SCHEDULE_OAUTH_JWKS_URI") or "").strip()
+    if configured:
+        return configured
+    issuer = get_oauth_issuer()
+    if "/realms/" in issuer:
+        return issuer.rstrip("/") + "/protocol/openid-connect/certs"
+    return ""
+
+
+def get_oauth_audience() -> tuple[str, ...]:
+    """Accepted ``aud`` values in agentplane mode (comma separated)."""
+    _ensure_env_loaded()
+    raw = os.environ.get("SCHEDULE_OAUTH_AUDIENCE", "")
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def get_identity_db_config() -> PostgresConnectionConfig:
+    """Where the identity system keeps its tables.
+
+    ``SCHEDULE_IDENTITY_CONNECTION`` is a named-connection FQN; otherwise the
+    ``SCHEDULE_IDENTITY_DB_*`` block is used.  With neither, the identity
+    tables are assumed to live in the schedule database, so its connection is
+    reused.
+    """
+    _ensure_env_loaded()
+    configured = os.environ.get("SCHEDULE_IDENTITY_CONNECTION")
+    if configured:
+        from rhosocial.activerecord.backend.named_connection import (
+            NamedConnectionResolver,
+        )
+
+        return NamedConnectionResolver(configured).load().resolve({})
+    if os.environ.get("SCHEDULE_IDENTITY_DB_HOST"):
+        _require(IDENTITY_DB_ENV_VARS, what="identity database configuration")
+        return PostgresConnectionConfig(
+            host=os.environ["SCHEDULE_IDENTITY_DB_HOST"],
+            port=int(os.environ["SCHEDULE_IDENTITY_DB_PORT"]),
+            database=os.environ["SCHEDULE_IDENTITY_DB_NAME"],
+            username=os.environ["SCHEDULE_IDENTITY_DB_USER"],
+            password=os.environ["SCHEDULE_IDENTITY_DB_PASSWORD"],
+        )
+    return get_db_config()
+
+
 def get_token() -> str | None:
     """Return the bearer token for a local caller, or ``None`` if none is set.
 
@@ -139,7 +237,9 @@ def get_token() -> str | None:
     if path:
         resolved = Path(path).expanduser()
         if not resolved.exists():
-            raise DatabaseError(f"SCHEDULE_TOKEN_FILE points at a missing file: {resolved}")
+            raise DatabaseError(
+                f"SCHEDULE_TOKEN_FILE points at a missing file: {resolved}"
+            )
         token = resolved.read_text(encoding="utf-8").strip()
         if not token:
             raise DatabaseError(f"SCHEDULE_TOKEN_FILE is empty: {resolved}")

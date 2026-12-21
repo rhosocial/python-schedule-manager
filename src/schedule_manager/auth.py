@@ -3,9 +3,9 @@
 Two distinct jobs, kept apart on purpose:
 
 * :class:`TokenTableVerifier` answers "is this token valid, and who is it?"  It
-  is a thin adapter over :meth:`User.resolve_token`, which is the single
-  credential check in the codebase — a second implementation inevitably drifts,
-  and the copy that forgets ``revoked_at`` is a full authentication bypass.
+  is a thin adapter over the identity system's credential check, which is the
+  single credential check in the codebase -- a second implementation inevitably
+  drifts, and the copy that forgets revocation is a full authentication bypass.
 * :data:`TOOL_SCOPES` answers "may this token call this tool?"  Enforcement
   lives in ``mcp_server._ScopeEnforcementMiddleware`` so that an insufficient
   scope produces an HTTP 403, which is what a client can act on, rather than a
@@ -17,7 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextvars import ContextVar, Token
 
-from .models.user import READ, WRITE
+from .scopes import READ, WRITE
 
 CLIENT_ID = "schedule-manager"
 
@@ -85,7 +85,7 @@ def take_resolved(token: str):
     if not _constant_time_equals(cached_token, token):
         return None
     # Consume: a single request resolves once, and re-reading it would mask a
-    # second resolve_token call that should have been caught.
+    # second credential lookup that should have been caught.
     _resolved.set(None)
     return record
 

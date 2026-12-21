@@ -29,7 +29,7 @@ from pydantic import (
 )
 
 from . import __version__
-from .models.user import APP_ID, READ, SCOPES, WRITE
+from .scopes import APP_ID, READ, SCOPES, WRITE
 
 SCHEMA_VERSION = 1
 
@@ -242,10 +242,11 @@ class ScheduleManifest:
                 "live": f"{base}{cls.LIVE_PATH}",
                 "ready": f"{base}{cls.READY_PATH}",
             },
-            # Opaque, self-issued bearer tokens today; ``token_claims`` becomes
-            # the binding when the Keycloak/OIDC client lands.
+            # The credential is issued by the deployment's identity system
+            # (local opaque access token or agentplane/Keycloak JWT), never by
+            # this service.
             identity={
-                "binding": "self_issued_token",
+                "binding": "central_access_token",
                 "audience": APP_ID,
                 "scopes": list(SCOPES),
             },

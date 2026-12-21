@@ -13,7 +13,7 @@ from typing import ClassVar
 from rhosocial.activerecord.interface.update import IDataPreparationBehavior
 from rhosocial.activerecord.query import AsyncActiveQuery
 
-from ..identity import current_user_id
+from ..identity import current_subject
 
 
 class UserScopedQuery(AsyncActiveQuery):
@@ -39,7 +39,7 @@ class UserScopedQuery(AsyncActiveQuery):
     def __init__(self, model_class, *, user_scope: bool = True):
         super().__init__(model_class)
         if user_scope:
-            self.where(model_class.c.user_id == current_user_id())
+            self.where(model_class.c.user_id == current_subject())
 
 
 class UserOwnedMixin(IDataPreparationBehavior):
@@ -64,12 +64,12 @@ class UserOwnedMixin(IDataPreparationBehavior):
         return cls.__query_class__(cls, user_scope=False)
 
     def prepare_save_data(self, data: dict, is_new: bool) -> dict:
-        user_id = current_user_id()
-        data["user_id"] = user_id
+        subject = current_subject()
+        data["user_id"] = subject
         # Also reflect it on the instance: the framework hands this method a
         # payload, not the model, so without this the in-memory object would keep
         # the placeholder while the stored row has the real owner.
-        self.user_id = user_id
+        self.user_id = subject
         return data
 
 

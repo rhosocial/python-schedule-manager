@@ -30,7 +30,7 @@ from schedule_manager.mcp_server import (
     _ScopeEnforcement,
 )
 from schedule_manager.models import SCOPES
-from schedule_manager.models.user import APP_ID, READ, WRITE
+from schedule_manager.scopes import APP_ID, READ, WRITE
 
 # ── Token header parsing ─────────────────────────────────────────────────────
 
@@ -176,7 +176,13 @@ def _scope(authorization: str | None = None, method="POST", path=MCP_PATH):
 
 
 def _body(payload: dict) -> list:
-    return [{"type": "http.request", "body": json.dumps(payload).encode(), "more_body": False}]
+    return [
+        {
+            "type": "http.request",
+            "body": json.dumps(payload).encode(),
+            "more_body": False,
+        }
+    ]
 
 
 def _verifier():
@@ -185,9 +191,9 @@ def _verifier():
     These tests exercise the refusal paths, which answer ``None`` before any
     query is attempted, so a missing pool is not what is under test.
     """
-    from schedule_manager.credentials import SdkTokenVerifier
+    from schedule_manager.credentials import LocalAccessTokenSource, SdkTokenVerifier
 
-    return SdkTokenVerifier()
+    return SdkTokenVerifier(LocalAccessTokenSource())
 
 
 class TestScopeGate:
@@ -243,7 +249,11 @@ class TestScopeGate:
     async def test_tools_list_needs_no_scope(self):
         downstream = _Recorder()
         gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(_scope("Bearer sm_x"), _replay(_body({"method": "tools/list"}), _empty), _noop)
+        await gate(
+            _scope("Bearer sm_x"),
+            _replay(_body({"method": "tools/list"}), _empty),
+            _noop,
+        )
         assert downstream.called is True
 
     async def test_malformed_body_passes_through(self):
@@ -253,26 +263,21 @@ class TestScopeGate:
         await gate(_scope("Bearer sm_x"), _replay(messages, _empty), _noop)
         assert downstream.called is True
 
-    async def test_unresolvable_token_is_left_to_the_sdk(self, monkeypatch):
+    async def test_unresolvable_token_is_left_to_the_sdk(self):
         """A token that does not resolve must not be answered with 403.
 
-        The gate has a pool here, so the credential really is looked up; the
-        lookup is stubbed to fail the way an unknown or revoked token does.
+        With no credential source the gate cannot resolve anything, which is
+        exactly the "unknown or revoked" answer.
         """
-        from schedule_manager.errors import Unauthenticated
-        from schedule_manager.models import User
-
-        async def resolve(_token):
-            raise Unauthenticated("unknown token")
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-
         downstream = _Recorder()
         send = _Send()
         gate = _ScopeEnforcement(downstream, "http://x:8000")
         await gate(
             _scope("Bearer sm_x"),
-            _replay(_body({"method": "tools/call", "params": {"name": "create_schedule"}}), _empty),
+            _replay(
+                _body({"method": "tools/call", "params": {"name": "create_schedule"}}),
+                _empty,
+            ),
             send,
         )
         assert downstream.called is True
@@ -284,7 +289,9 @@ class TestScopeGate:
         gate = _ScopeEnforcement(downstream, "http://x:8000")
         await gate(
             _scope("Bearer sm_x"),
-            _replay(_body({"method": "tools/call", "params": {"name": "whoami"}}), _empty),
+            _replay(
+                _body({"method": "tools/call", "params": {"name": "whoami"}}), _empty
+            ),
             _noop,
         )
         assert downstream.called is True
@@ -305,12 +312,12 @@ class TestScopeGateEnforcement:
     def _gate(monkeypatch, granted: tuple[str, ...], downstream):
         """Build a gate whose credential lookup is stubbed.
 
-        ``monkeypatch`` is not optional here: replacing ``User.resolve_token``
-        on the class outlives the test and silently disables real credential
-        checking for everything that runs afterwards.
+        The source is a test double: opening a real identity connection is what
+        the scope gate must not need in order to be unit tested.
         """
+        from rhosocial.mcpserver import SELF_ISSUED, Principal
+
         from schedule_manager import mcp_server
-        from schedule_manager.models import User
 
         class _Pool:
             def connection(self):
@@ -322,33 +329,24 @@ class TestScopeGateEnforcement:
 
                 return _ctx()
 
-        class _Record:
-            """Stands in for the resolved ApiToken.
+        class _Source:
+            async def verify(self, _token):
+                # NULL and [] must behave the same: no granted scope.
+                scopes = () if granted is None else granted
+                return Principal(
+                    central_user_id="1",
+                    client_id=SELF_ISSUED,
+                    scopes=frozenset(scopes),
+                    token_id="7",
+                )
 
-            Carries the owner fields as derived-field attributes and the scopes
-            as ``scope_list`` — the shape ``resolve_token`` now returns, rather
-            than a ``(User, ApiToken)`` pair.
-            """
-
-            id = 7
-            user_id = 1
-            scope_list = None
-
-        async def resolve(_token):
-            record = _Record()
-            # NULL and [] must behave the same: ARRAY_AGG over no rows is NULL.
-            record.scope_list = None if granted is None else list(granted)
-            return record
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
         monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
-        return _ScopeEnforcement(downstream, "https://mcp.example.com")
+        return _ScopeEnforcement(downstream, "https://mcp.example.com", _Source())
 
     @staticmethod
-    def _gate_invalid(monkeypatch, error, downstream):
+    def _gate_invalid(monkeypatch, downstream):
         """A gate whose token always fails to resolve."""
         from schedule_manager import mcp_server
-        from schedule_manager.models import User
 
         class _Pool:
             def connection(self):
@@ -360,20 +358,18 @@ class TestScopeGateEnforcement:
 
                 return _ctx()
 
-        async def resolve(_token):
-            raise error
+        class _Source:
+            async def verify(self, _token):
+                return None
 
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
         monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
-        return _ScopeEnforcement(downstream, "https://mcp.example.com")
+        return _ScopeEnforcement(downstream, "https://mcp.example.com", _Source())
 
     async def test_invalid_token_gets_401_not_403(self, monkeypatch):
         """A token string that does not resolve is an authentication failure."""
-        from schedule_manager.errors import Unauthenticated
-
         downstream = _Recorder()
         send = _Send()
-        gate = self._gate_invalid(monkeypatch, Unauthenticated("unknown token"), downstream)
+        gate = self._gate_invalid(monkeypatch, downstream)
         payload = {"method": "tools/call", "params": {"name": "create_schedule"}}
         await gate(_scope("Bearer sm_bogus"), _replay(_body(payload), _empty), send)
         assert downstream.called is True
@@ -384,7 +380,7 @@ class TestScopeGateEnforcement:
 
         downstream = _Recorder()
         send = _Send()
-        gate = self._gate_invalid(monkeypatch, Unauthenticated("token has been revoked"), downstream)
+        gate = self._gate_invalid(monkeypatch, downstream)
         payload = {"method": "tools/call", "params": {"name": "create_schedule"}}
         await gate(_scope("Bearer sm_revoked"), _replay(_body(payload), _empty), send)
         assert downstream.called is True
@@ -552,7 +548,11 @@ class TestBodyLimit:
         gate = _ScopeEnforcement(downstream, "http://x:8000")
 
         queue = [
-            {"type": "http.request", "body": b"x" * (MAX_BODY_BYTES + 1), "more_body": True},
+            {
+                "type": "http.request",
+                "body": b"x" * (MAX_BODY_BYTES + 1),
+                "more_body": True,
+            },
             {"type": "http.request", "body": b"x" * 100, "more_body": True},
             {"type": "http.request", "body": b"x", "more_body": False},
         ]
@@ -666,27 +666,29 @@ class TestSingleResolutionPerRequest:
             ).encode(),
         }
 
-    async def test_verifier_reuses_the_gate_result(self, monkeypatch):
+    async def test_verifier_reuses_the_gate_result(self):
+        from rhosocial.mcpserver import SELF_ISSUED, Principal
+
         from schedule_manager import auth
-        from schedule_manager.models import User
+        from schedule_manager.credentials import SdkTokenVerifier
 
         calls = []
+        principal = Principal(
+            central_user_id="42",
+            client_id=SELF_ISSUED,
+            scopes=frozenset({READ, WRITE}),
+            token_id="7",
+        )
 
-        class _Record:
-            user_id = 42
-            scope_list = [READ, WRITE]
-            expires_at = None
-
-        async def resolve(_token):
-            calls.append(_token)
-            return _Record()
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
+        class _Source:
+            async def verify(self, token):
+                calls.append(token)
+                return principal
 
         # Publish the way the gate does, then let the verifier ask.
-        reset = auth.publish_resolved("sm_live", _Record())
+        reset = auth.publish_resolved("sm_live", principal)
         try:
-            access = await _verifier().verify_token("sm_live")
+            access = await SdkTokenVerifier(_Source()).verify_token("sm_live")
         finally:
             auth.clear_resolved(reset)
 
@@ -695,27 +697,29 @@ class TestSingleResolutionPerRequest:
         assert access.subject == "42"
         assert list(access.scopes) == [READ, WRITE]
 
-    async def test_a_different_token_does_not_reuse(self, monkeypatch):
+    async def test_a_different_token_does_not_reuse(self):
         """A request presenting another credential must not inherit this one."""
+        from rhosocial.mcpserver import SELF_ISSUED, Principal
+
         from schedule_manager import auth
-        from schedule_manager.models import User
+        from schedule_manager.credentials import SdkTokenVerifier
 
         calls = []
+        principal = Principal(
+            central_user_id="42",
+            client_id=SELF_ISSUED,
+            scopes=frozenset({READ}),
+            token_id="7",
+        )
 
-        class _Record:
-            user_id = 42
-            scope_list = [READ]
-            expires_at = None
+        class _Source:
+            async def verify(self, token):
+                calls.append(token)
+                return principal
 
-        async def resolve(token):
-            calls.append(token)
-            return _Record()
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-
-        reset = auth.publish_resolved("sm_mine", _Record())
+        reset = auth.publish_resolved("sm_mine", principal)
         try:
-            await _verifier().verify_token("sm_someone_else")
+            await SdkTokenVerifier(_Source()).verify_token("sm_someone_else")
         finally:
             auth.clear_resolved(reset)
 
@@ -737,19 +741,17 @@ class TestSingleResolutionPerRequest:
         finally:
             auth.clear_resolved(reset)
 
-    async def test_a_failed_resolution_is_never_published(self, monkeypatch):
+    async def test_a_failed_resolution_is_never_published(self):
         """Failures must stay the SDK's to answer, or 401s turn into 403s."""
         from schedule_manager import auth
-        from schedule_manager.errors import Unauthenticated
-        from schedule_manager.models import User
+        from schedule_manager.credentials import SdkTokenVerifier
 
-        async def resolve(_token):
-            raise Unauthenticated("unknown token")
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
+        class _Source:
+            async def verify(self, _token):
+                return None
 
         assert auth.take_resolved("sm_bad") is None
-        assert await _verifier().verify_token("sm_bad") is None
+        assert await SdkTokenVerifier(_Source()).verify_token("sm_bad") is None
 
 
 class TestHealthProbe:
@@ -822,28 +824,34 @@ class TestHealthProbe:
 
     async def test_an_escaping_failure_is_still_a_503(self, monkeypatch):
         """A pool that cannot hand out a connection must not become a 500."""
-        send, _ = await self._probe(monkeypatch, self._pool(RuntimeError("pool exhausted")))
+        send, _ = await self._probe(
+            monkeypatch, self._pool(RuntimeError("pool exhausted"))
+        )
         assert send.status == 503
 
     async def test_no_credential_is_required(self, monkeypatch):
         """Nothing polls the probe with a token, so asking for one would report
         a healthy container as broken."""
-        from schedule_manager.models import User
+        from schedule_manager.credentials import LocalAccessTokenSource
 
-        async def resolve(_token):
+        async def verify(_self, _token):
             raise AssertionError("the health probe must not resolve credentials")
 
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
+        monkeypatch.setattr(LocalAccessTokenSource, "verify", verify)
         send, downstream = await self._probe(monkeypatch, self._pool(True))
         assert send.status == 200
         assert downstream.called is False
 
     async def test_a_bogus_token_does_not_change_the_answer(self, monkeypatch):
-        send, _ = await self._probe(monkeypatch, self._pool(True), authorization="Bearer sm_bogus")
+        send, _ = await self._probe(
+            monkeypatch, self._pool(True), authorization="Bearer sm_bogus"
+        )
         assert send.status == 200
 
     async def test_readyz_is_the_same_answer_as_healthz(self, monkeypatch):
-        send, downstream = await self._probe(monkeypatch, self._pool(True), path=READY_PATH)
+        send, downstream = await self._probe(
+            monkeypatch, self._pool(True), path=READY_PATH
+        )
         assert send.status == 200
         assert json.loads(send.body) == {"status": "ok"}
         assert downstream.called is False
@@ -931,7 +939,9 @@ class TestAppManifest:
         assert document.languages
         assert document.default_language in document.languages
 
-    async def test_unknown_fields_are_ignored_like_the_platform_reader(self, monkeypatch):
+    async def test_unknown_fields_are_ignored_like_the_platform_reader(
+        self, monkeypatch
+    ):
         send, _ = await self._fetch(monkeypatch)
         raw = json.loads(send.body)
         raw["a_field_from_a_newer_contract"] = {"kept": "out of the way"}

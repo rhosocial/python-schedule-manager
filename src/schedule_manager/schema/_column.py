@@ -11,18 +11,22 @@ package owns the SQL side.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
-from rhosocial.activerecord.backend.expression import (
-    CreateIndexExpression,
-    DropTableExpression,
-)
+from rhosocial.activerecord.backend.expression.objects import Index, Table
 from rhosocial.activerecord.backend.expression.statements import (
     ColumnConstraint,
-    ColumnConstraintType,
+    ColumnDefaultConstraint,
     ColumnDefinition,
+    ColumnForeignKeyConstraint,
+    ColumnNotNullConstraint,
+    ColumnPrimaryKeyConstraint,
+    ColumnUniqueConstraint,
+    CreateIndexStatement,
+    DropTableStatement,
     ReferentialAction,
 )
+from rhosocial.activerecord.backend.expression.types import DataType
 
 if TYPE_CHECKING:
     from rhosocial.activerecord.backend.expression.bases import SQLDialectBase
@@ -31,7 +35,7 @@ TIMESTAMP = "TIMESTAMP WITH TIME ZONE"
 
 
 def column(
-    dialect: "SQLDialectBase",
+    dialect: SQLDialectBase,
     name: str,
     sql_type: str,
     *,
@@ -39,8 +43,8 @@ def column(
     not_null: bool = False,
     unique: bool = False,
     default: Any | None = None,
-    references: Optional[tuple[str, str]] = None,
-    on_delete: Optional[ReferentialAction] = None,
+    references: tuple[str, str] | None = None,
+    on_delete: ReferentialAction | None = None,
 ) -> ColumnDefinition:
     """Build one ``ColumnDefinition``.
 
@@ -56,65 +60,68 @@ def column(
     would collide on ``fk_user_id`` before ``create_all`` finished.
 
     So nothing here may rely on a constraint name.  A name that has to be unique
-    belongs in ``table_constraints`` with a name derived from the table, as
-    ``schema/tokens.py`` does for its composite primary key — which is exactly the
-    distinction that renaming a table exposed.
+    belongs in ``table_constraints`` with a name derived from the table.
     """
     constraints: list[ColumnConstraint] = []
     if primary_key:
         constraints.append(
-            ColumnConstraint(dialect, ColumnConstraintType.PRIMARY_KEY, name=f"pk_{name}")
+            ColumnConstraint(dialect, branch=ColumnPrimaryKeyConstraint(dialect))
         )
     if not_null:
-        constraints.append(ColumnConstraint(dialect, ColumnConstraintType.NOT_NULL))
+        constraints.append(
+            ColumnConstraint(dialect, branch=ColumnNotNullConstraint(dialect))
+        )
     if unique:
-        constraints.append(ColumnConstraint(dialect, ColumnConstraintType.UNIQUE))
+        constraints.append(
+            ColumnConstraint(dialect, branch=ColumnUniqueConstraint(dialect))
+        )
     if default is not None:
         constraints.append(
-            ColumnConstraint(dialect, ColumnConstraintType.DEFAULT, default_value=default)
+            ColumnConstraint(dialect, branch=ColumnDefaultConstraint(dialect, default))
         )
     if references is not None:
         table, target = references
         constraints.append(
             ColumnConstraint(
                 dialect,
-                ColumnConstraintType.FOREIGN_KEY,
-                name=f"fk_{name}",
-                foreign_key_reference=(table, [target]),
-                on_delete=on_delete,
+                branch=ColumnForeignKeyConstraint(
+                    dialect,
+                    references=(Table(dialect, table), [target]),
+                    on_delete=on_delete,
+                ),
             )
         )
     return ColumnDefinition(
         dialect,
         name,
-        dialect.parse_type(sql_type),
+        DataType.parse_data_type_str(dialect, sql_type),
         constraints=constraints or None,
     )
 
 
 def create_index(
-    dialect: "SQLDialectBase",
+    dialect: SQLDialectBase,
     index_name: str,
     table_name: str,
     columns: list[str],
     *,
     unique: bool = False,
-) -> CreateIndexExpression:
+) -> CreateIndexStatement:
     """Build a standalone ``CREATE INDEX``.
 
-    Indexes cannot be inlined in ``CREATE TABLE`` — the formatter rejects that
-    with ``UnsupportedFeatureError`` (``dialect/mixins/ddl_table.py:613-620``).
+    Indexes cannot be inlined in ``CREATE TABLE`` -- the formatter rejects that
+    with ``UnsupportedFeatureError``.
     """
-    return CreateIndexExpression(
+    return CreateIndexStatement(
         dialect,
-        index_name,
-        table_name,
-        columns,
+        index=Index(dialect, index_name),
+        table=Table(dialect, table_name),
+        columns=columns,
         unique=unique,
         if_not_exists=True,
     )
 
 
-def drop_table(dialect: "SQLDialectBase", table_name: str) -> DropTableExpression:
+def drop_table(dialect: SQLDialectBase, table_name: str) -> DropTableStatement:
     """Build ``DROP TABLE IF EXISTS``."""
-    return DropTableExpression(dialect=dialect, table=table_name, if_exists=True)
+    return DropTableStatement(dialect, Table(dialect, table_name), if_exists=True)

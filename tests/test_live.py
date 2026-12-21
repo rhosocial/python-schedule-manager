@@ -11,128 +11,25 @@ import pytest
 from dateutil.tz import tzutc
 
 from schedule_manager.errors import ScheduleManagerError, Unauthenticated
-from schedule_manager.identity import set_cli_user
-from schedule_manager.models import SCOPES, ApiToken, Schedule, User
+from schedule_manager.identity import set_cli_subject
+from schedule_manager.models import Schedule
 
 
 @pytest.fixture
-async def alice(tables, as_user):
-    user, token = await User.open_account("alice", scopes=SCOPES, label="alice-token")
+async def alice(tables, accounts, as_user):
+    user, token = await accounts.open_account("alice", label="alice-token")
     with as_user(user.id):
         yield user, token
 
 
 @pytest.fixture
-async def bob(tables, as_user):
-    user, token = await User.open_account("bob", scopes=SCOPES, label="bob-token")
+async def bob(tables, accounts, as_user):
+    user, token = await accounts.open_account("bob", label="bob-token")
     with as_user(user.id):
         yield user, token
 
 
 # ── Accounts ─────────────────────────────────────────────────────────────────
-
-
-class TestAccountLifecycle:
-    async def test_open_account_returns_user_and_token(self, tables):
-        user, token = await User.open_account("carol", label="laptop")
-        assert user.id is not None
-        assert user.username == "carol"
-        assert user.is_active is True
-        assert token.startswith("sm_")
-
-    async def test_duplicate_username_rejected(self, tables):
-        await User.open_account("dave")
-        with pytest.raises(Exception):
-            await User.open_account("dave")
-
-    async def test_token_is_not_stored_in_plaintext(self, tables, as_user):
-        _user, token = await User.open_account("erin")
-        record = await ApiToken.find_one(1)
-        assert record is not None
-        assert record.token_hash != token
-        assert token not in record.token_hash
-
-    async def test_scopes_are_one_row_each(self, tables, as_user):
-        user, _ = await User.open_account("frank")
-        record = await ApiToken.query().where(ApiToken.c.user_id == user.id).one()
-        scopes = await user.token_scopes(record.id)
-        assert sorted(scopes) == sorted(SCOPES)
-
-    async def test_restricted_scopes(self, tables):
-        user, _ = await User.open_account("gina", scopes=["schedule.schedules:read"])
-        record = await ApiToken.query().where(ApiToken.c.user_id == user.id).one()
-        assert await user.has_scope(record.id, "schedule.schedules:read") is True
-        assert await user.has_scope(record.id, "schedule.schedules:write") is False
-
-    async def test_close_account_revokes_tokens(self, tables):
-        user, token = await User.open_account("hank")
-        record = await ApiToken.query().where(ApiToken.c.user_id == user.id).one()
-        await user.close_account()
-
-        reloaded = await User.find_one(user.id)
-        assert reloaded.is_active is False
-        reloaded_record = await ApiToken.find_one(record.id)
-        assert reloaded_record.revoked_at is not None
-        with pytest.raises(ScheduleManagerError):
-            await User.authenticate(token)
-
-    async def test_closed_user_keeps_its_row(self, tables):
-        user, _ = await User.open_account("iris")
-        await user.close_account()
-        assert await User.find_one(user.id) is not None
-
-
-# ── Credential verification ──────────────────────────────────────────────────
-
-
-class TestAuthenticate:
-    async def test_valid_token_resolves_user(self, tables):
-        user, token = await User.open_account("jack")
-        resolved = await User.authenticate(token)
-        assert resolved.id == user.id
-
-    async def test_empty_token_rejected(self, tables):
-        for value in ("", "   ", None):
-            with pytest.raises(Unauthenticated):
-                await User.authenticate(value)
-
-    async def test_unknown_token_rejected(self, tables):
-        with pytest.raises(Unauthenticated, match="unknown token"):
-            await User.authenticate("sm_not-a-real-token")
-
-    async def test_revoked_token_rejected(self, tables):
-        user, token = await User.open_account("kate")
-        record = await ApiToken.query().where(ApiToken.c.user_id == user.id).one()
-        await user.revoke_token(record.id)
-        with pytest.raises(Unauthenticated, match="revoked"):
-            await User.authenticate(token)
-
-    async def test_expired_token_rejected(self, tables):
-        user, token = await User.open_account("liam", expires_at=datetime.now(tzutc()) - timedelta(hours=1))
-        with pytest.raises(Unauthenticated, match="expired"):
-            await User.authenticate(token)
-
-    async def test_rotate_token_invalidates_the_old_one(self, tables):
-        user, old = await User.open_account("mia")
-        record = await ApiToken.query().where(ApiToken.c.user_id == user.id).one()
-        new, new_id = await user.rotate_token(record.id, label="rotated")
-
-        assert new != old
-        assert new.startswith("sm_")
-        assert await User.authenticate(new)
-        with pytest.raises(Unauthenticated, match="revoked"):
-            await User.authenticate(old)
-        assert (await ApiToken.find_one(new_id)) is not None
-
-    async def test_revoke_rejects_a_token_owned_by_someone_else(self, tables):
-        one, _ = await User.open_account("nina")
-        other, _ = await User.open_account("omar")
-        other_record = await ApiToken.query().where(ApiToken.c.user_id == other.id).one()
-        with pytest.raises(Unauthenticated, match="does not belong"):
-            await one.revoke_token(other_record.id)
-
-
-# ── CRUD ─────────────────────────────────────────────────────────────────────
 
 
 class TestScheduleCRUD:
@@ -143,7 +40,7 @@ class TestScheduleCRUD:
         assert s.title == "Test Task"
         assert s.status == "pending"
         assert s.priority == 3
-        assert s.user_id == alice[0].id
+        assert s.user_id == str(alice[0].id)
 
     async def test_get(self, tables, alice):
         s = Schedule(title="Get Me")
@@ -190,29 +87,31 @@ class TestScheduleCRUD:
         found = await Schedule.find_one(s.id)
         assert found.tags == ["work", "urgent"]
 
-    async def test_insert_ownership_ignores_a_supplied_user_id(self, tables, as_user):
-        alice, _ = await User.open_account("a1")
-        bob, _ = await User.open_account("b1")
+    async def test_insert_ownership_ignores_a_supplied_user_id(
+        self, tables, as_user, accounts
+    ):
+        alice, _ = await accounts.open_account("a1")
+        bob, _ = await accounts.open_account("b1")
         with as_user(alice.id):
             s = Schedule(title="Not mine", user_id=bob.id)
             await s.save()
-            assert s.user_id == alice.id
+            assert s.user_id == str(alice.id)
             stored = await Schedule.find_one(s.id)
             assert stored is not None
-            assert stored.user_id == alice.id
+            assert stored.user_id == str(alice.id)
 
-    async def test_update_cannot_transfer_ownership(self, tables, as_user):
-        alice, _ = await User.open_account("a2")
-        bob, _ = await User.open_account("b2")
+    async def test_update_cannot_transfer_ownership(self, tables, as_user, accounts):
+        alice, _ = await accounts.open_account("a2")
+        bob, _ = await accounts.open_account("b2")
         with as_user(alice.id):
             s = Schedule(title="Mine")
             await s.save()
             sid = s.id
-            s.user_id = bob.id
+            s.user_id = str(bob.id)
             await s.save()
             stored = await Schedule.find_one(sid)
             assert stored is not None
-            assert stored.user_id == alice.id
+            assert stored.user_id == str(alice.id)
 
 
 # ── Queries ──────────────────────────────────────────────────────────────────
@@ -295,8 +194,12 @@ class TestScheduleQuery:
         assert items == []
 
     async def test_overdue(self, tables, alice):
-        await Schedule(title="Late", due_time=datetime.now(tzutc()) - timedelta(hours=1)).save()
-        await Schedule(title="Soon", due_time=datetime.now(tzutc()) + timedelta(hours=1)).save()
+        await Schedule(
+            title="Late", due_time=datetime.now(tzutc()) - timedelta(hours=1)
+        ).save()
+        await Schedule(
+            title="Soon", due_time=datetime.now(tzutc()) + timedelta(hours=1)
+        ).save()
         assert len(await Schedule.overdue()) == 1
 
 
@@ -376,7 +279,9 @@ class TestIsolation:
         with pytest.raises(Unauthenticated):
             await Schedule.query().count()
 
-    async def test_switching_identity_switches_the_view(self, tables, alice, bob, as_user):
+    async def test_switching_identity_switches_the_view(
+        self, tables, alice, bob, as_user
+    ):
         with as_user(alice[0].id):
             await Schedule(title="alice task").save()
         with as_user(alice[0].id):
@@ -389,10 +294,9 @@ class TestIsolation:
 class TestBulkCreateSerialisesJsonb:
     """bulk_create bypasses _insert_internal, so the hook must be on save_data."""
 
-    async def test_bulk_create_writes_json_arrays(self, tables, as_user):
-        from schedule_manager.models import User
+    async def test_bulk_create_writes_json_arrays(self, tables, as_user, accounts):
 
-        user, _ = await User.open_account("bulk")
+        user, _ = await accounts.open_account("bulk")
         with as_user(user.id):
             await Schedule.bulk_create(
                 [Schedule(title=f"bulk-{n}", tags=["x", "y"]) for n in range(3)],
@@ -403,10 +307,11 @@ class TestBulkCreateSerialisesJsonb:
             for row in rows:
                 assert row.tags == ["x", "y"]
 
-    async def test_bulk_create_writes_empty_arrays_not_objects(self, tables, as_user):
-        from schedule_manager.models import User
+    async def test_bulk_create_writes_empty_arrays_not_objects(
+        self, tables, as_user, accounts
+    ):
 
-        user, _ = await User.open_account("bulk2")
+        user, _ = await accounts.open_account("bulk2")
         with as_user(user.id):
             await Schedule.bulk_create([Schedule(title="bulk-empty")], batch_size=5)
             row = await Schedule.query().one()

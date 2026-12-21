@@ -19,18 +19,19 @@ Every operation resolves a token to exactly one user before touching data:
 | Streamable HTTP | `Authorization: Bearer <token>` header |
 | CLI | `--token`, `SCHEDULE_TOKEN`, or `SCHEDULE_TOKEN_FILE` |
 
-The SDK's `AuthContextMiddleware` validates the header and publishes the result
-on a request-scoped ContextVar; the CLI binds the same value explicitly. Both
-are read by `identity.current_user_id()`, which is the only place identity is
-obtained. Tokens are opaque random strings stored as SHA-256 digests; they are
-revoked, never deleted.
+Credentials belong to the deployment's identity system (`SCHEDULE_IDENTITY_SYSTEM`):
+`local` reads the opaque access tokens of the bundled `rhosocial-user`
+application in the identity database; `agentplane` verifies Keycloak JWTs
+locally. The SDK's `AuthContextMiddleware` validates the header and publishes
+the result on a request-scoped ContextVar; the CLI binds the same value
+explicitly. Both are read by `identity.current_subject()`, which is the only
+place identity is obtained. This service stores no password, session or token.
 
 ## Core Concepts
 
 - **Schedule** — A task or event with title, description, status, priority, timing, and recurrence
-- **User** — account holder; `is_active` is its single "is it live" flag
-- **ApiToken** — one bearer credential, invalidated by `revoked_at`
-- **ApiTokenScope** — one granted scope per row, composite primary key
+- **Identity** — An account held by the identity application; this service only reads its access tokens
+- **Principal** — the verified caller handed to the MCP layer (`central_user_id`, scopes, expiry)
 - Uses PostgreSQL with JSONB for tags/rdate/exdate fields
 - Soft delete via `deleted_at` timestamp (never hard-deletes)
 - Auto-managed `created_at`/`updated_at` timestamps

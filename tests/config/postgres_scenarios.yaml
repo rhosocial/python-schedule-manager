@@ -1,0 +1,239 @@
+#
+# postgres Test Scenarios Configuration
+#
+# This file defines the database connections that the test suite will run against.
+# You can define multiple scenarios with different connection parameters.
+#
+# IMPORTANT:
+# 1. Make sure the specified database exists and the user has permissions to
+# CREATE and DROP tables.
+# 2. For security, avoid hardcoding passwords here. It is recommended to use
+# environment variables, which are supported via the ${ENV_VAR_NAME} syntax.
+#
+# For example:
+# password: ${PG_PASSWORD}
+#
+
+scenarios:
+  # Default connection to a local postgres server.
+  # The test suite will run all tests against this scenario.
+  postgres_19:
+    host: "postgres-19.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_18:
+    host: "postgres-18.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_17:
+    host: "postgres-17.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_16:
+    host: "postgres-16.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_15:
+    host: "postgres-15.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_14:
+    host: "postgres-14.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_13:
+    host: "postgres-13.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_12:
+    host: "postgres-12.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_11:
+    host: "postgres-11.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_10:
+    host: "postgres-10.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_9:
+    host: "postgres-9.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_19:
+    host: "postgres-exts-19.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_18:
+    host: "postgres-exts-18.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_17:
+    host: "postgres-exts-17.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_16:
+    host: "postgres-exts-16.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_15:
+    host: "postgres-exts-15.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_14:
+    host: "postgres-exts-14.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_13:
+    host: "postgres-exts-13.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_12:
+    host: "postgres-exts-12.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_11:
+    host: "postgres-exts-11.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_10:
+    host: "postgres-exts-10.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
+  postgres_exts_9:
+    host: "postgres-exts-9.n.rho.im"
+    port: 5432
+    username: "root"
+    # Replace with your password or use an environment variable.
+    password: "password"
+    database: "test_db"
+    # You can add other connection parameters here if needed, e.g.:
+    sslmode: "verify-full"
+    sslrootcert: "tests/config/postgres_root.pem"
