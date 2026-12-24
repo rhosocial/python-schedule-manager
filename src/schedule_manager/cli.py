@@ -13,7 +13,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from datetime import datetime
 from typing import Any
@@ -22,7 +21,12 @@ from pydantic import ValidationError
 from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.activerecord.connection.pool import AsyncBackendPool
 
-from .config import configure_logging, get_identity_config, get_token
+from .config import (
+    configure_logging,
+    get_cli_pool_config,
+    get_identity_config,
+    get_token,
+)
 from .credentials import ApiTokenCredentialSource, CredentialSources
 from .db import close_pool, connection, create_pool
 from .errors import (
@@ -141,7 +145,10 @@ async def _init(args: argparse.Namespace) -> AsyncBackendPool | None:
     to release, and therefore one that leaked every time the pool was replaced.
     """
     try:
-        pool = await create_pool()
+        # A CLI process is short-lived and uses one connection, so it asks for
+        # the sizing without warmup connections; the settings value applies if
+        # the operator set one.
+        pool = await create_pool(sizing=get_cli_pool_config())
         configure_logging()
     except DatabaseError as e:
         _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
@@ -821,9 +828,6 @@ async def _run(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
-    # A CLI process is short-lived and uses one connection, so pool warmup
-    # would only cost an extra connect.
-    os.environ.setdefault("SCHEDULE_POOL_MIN", "0")
     # Before anything else: the ORM logs every statement at DEBUG, and those
     # lines would land on the same stream as the JSON envelope.
     configure_logging()

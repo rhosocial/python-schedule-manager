@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -37,6 +38,8 @@ SERVER_ENV_VARS = (
     "SCHEDULE_PUBLIC_URL",
     "SCHEDULE_ALLOWED_HOSTS",
     "SCHEDULE_ALLOWED_ORIGINS",
+    "SCHEDULE_WORKERS",
+    "SCHEDULE_UVICORN_LOG_LEVEL",
 )
 
 
@@ -149,6 +152,19 @@ def get_token() -> str | None:
     return token or None
 
 
+#: Warmup connections a long-running server opens, and the ceiling per pool.
+#: These are the settings values ``SCHEDULE_POOL_MIN`` / ``SCHEDULE_POOL_MAX``
+#: default to; no caller repeats them.
+POOL_WARMUP = 1
+POOL_MAX = 10
+
+#: Warmup connections for a process that exits after one command.  The CLI
+#: wants none: its warmup connects would be paid for and then torn down, which
+#: is a second connect for no benefit.  An explicit ``SCHEDULE_POOL_MIN`` still
+#: wins, so this is only "unchanged if the operator says nothing".
+CLI_POOL_WARMUP = 0
+
+
 @dataclass(frozen=True)
 class PoolConfigValues:
     """Connection pool sizing.
@@ -158,21 +174,43 @@ class PoolConfigValues:
     keep a small positive value so the first requests do not pay for a connect.
     """
 
-    min_size: int = 1
-    max_size: int = 10
+    min_size: int = POOL_WARMUP
+    max_size: int = POOL_MAX
     #: Note: with ``SCHEDULE_WORKERS > 1`` every worker opens its own pool, so
     #: the server needs ``workers * max_size`` connections in total.
 
 
-def get_pool_config() -> PoolConfigValues:
+def get_pool_config(*, warmup: int | None = None) -> PoolConfigValues:
+    """Pool sizing.  ``warmup`` picks the default min size for the process kind.
+
+    Which default applies is a property of the process, not of the deployment:
+    a server keeps :data:`POOL_WARMUP` warm connections, a one-shot CLI keeps
+    :data:`CLI_POOL_WARMUP`.  Both live here, so the caller passes its choice
+    rather than carrying a connection count of its own.
+    """
     _ensure_env_loaded()
+    min_default = POOL_WARMUP if warmup is None else warmup
     try:
         return PoolConfigValues(
-            min_size=int(os.environ.get("SCHEDULE_POOL_MIN", "1")),
-            max_size=int(os.environ.get("SCHEDULE_POOL_MAX", "10")),
+            min_size=int(os.environ.get("SCHEDULE_POOL_MIN", str(min_default))),
+            max_size=int(os.environ.get("SCHEDULE_POOL_MAX", str(POOL_MAX))),
         )
     except ValueError as e:
         raise DatabaseError(f"Invalid SCHEDULE_POOL_MIN/MAX: {e}") from e
+
+
+def get_cli_pool_config() -> PoolConfigValues:
+    """The sizing a one-shot CLI process uses: no warmup unless one was asked for."""
+    return get_pool_config(warmup=CLI_POOL_WARMUP)
+
+
+#: One process is one event loop on one core; ``SCHEDULE_WORKERS`` scales out.
+#: Every worker opens its own pool, so the total connection count the server
+#: needs is ``workers * POOL_MAX``.
+SERVER_WORKERS = 1
+
+#: Uvicorn's own log level when ``SCHEDULE_UVICORN_LOG_LEVEL`` says nothing.
+UVICORN_LOG_LEVEL = "warning"
 
 
 @dataclass(frozen=True)
@@ -184,6 +222,25 @@ class ServerConfig:
     public_url: str = "http://127.0.0.1:8000"
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
+    workers: int = SERVER_WORKERS
+    uvicorn_log_level: str = UVICORN_LOG_LEVEL
+
+    @staticmethod
+    def workers_from(raw: str | None) -> int:
+        """Parse ``SCHEDULE_WORKERS``.
+
+        One worker is the default because that is what an unconfigured
+        deployment should get.  A value that is not a number, or is below one,
+        also means one: zero workers is a server that answers nothing, and
+        silently treating it as "as many as it likes" would multiply a
+        deployment's connection count without anyone asking.
+        """
+        if not raw:
+            return SERVER_WORKERS
+        try:
+            return max(SERVER_WORKERS, int(raw))
+        except ValueError:
+            return SERVER_WORKERS
 
     @property
     def mcp_path(self) -> str:
@@ -225,6 +282,24 @@ def _split_list(raw: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
+def get_child_environment(overrides: Mapping[str, str]) -> dict[str, str]:
+    """The environment to hand a subprocess, with this service's values layered on.
+
+    The one child this service starts is the backend CLI, and it reads its own
+    connection variables from its environment.  It inherits the parent's
+    environment rather than a curated subset: an operator's own variables must
+    reach it exactly as they reached this process.  Layout and credentials this
+    service already resolved are applied on top, because those are the values
+    they were validated against.
+
+    The read lives here, not at the call site, because this is the settings
+    module: a second ``os.environ`` read elsewhere would be a second place a
+    deployment value could come from.
+    """
+    _ensure_env_loaded()
+    return {**os.environ, **overrides}
+
+
 def get_server_config() -> ServerConfig:
     """Read the remote-server settings, falling back to loopback defaults.
 
@@ -240,6 +315,10 @@ def get_server_config() -> ServerConfig:
         public_url=os.environ.get("SCHEDULE_PUBLIC_URL", "http://127.0.0.1:8000"),
         allowed_hosts=_split_list(os.environ.get("SCHEDULE_ALLOWED_HOSTS", "")),
         allowed_origins=_split_list(os.environ.get("SCHEDULE_ALLOWED_ORIGINS", "")),
+        workers=ServerConfig.workers_from(os.environ.get("SCHEDULE_WORKERS")),
+        uvicorn_log_level=os.environ.get(
+            "SCHEDULE_UVICORN_LOG_LEVEL", UVICORN_LOG_LEVEL
+        ),
     )
 
 

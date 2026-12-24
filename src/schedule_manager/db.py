@@ -35,13 +35,15 @@ from rhosocial.activerecord.connection.pool import (
     get_current_async_pool as _current_pool,
 )
 
-from .config import get_db_config, get_pool_config
+from .config import PoolConfigValues, get_db_config, get_pool_config
 from .models import ApiToken, ApiTokenScope, Schedule, User
 
 MODELS = (Schedule, User, ApiToken, ApiTokenScope)
 
 async def create_pool(
     config: PostgresConnectionConfig | None = None,
+    *,
+    sizing: PoolConfigValues | None = None,
 ) -> AsyncBackendPool:
     """Build a connection pool.  Does not touch the models.
 
@@ -59,11 +61,13 @@ async def create_pool(
     """
     connection_config = config or get_db_config()
 
-    sizing = get_pool_config()
+    # Sizing is injected when the process kind decides its own warmup default
+    # (the CLI wants none); otherwise it is the settings value.
+    values = sizing or get_pool_config()
     pool = await AsyncBackendPool.create(
         PoolConfig(
-            min_size=sizing.min_size,
-            max_size=sizing.max_size,
+            min_size=values.min_size,
+            max_size=values.max_size,
             backend_factory=lambda: AsyncPostgresBackend(
                 connection_config=connection_config
             ),

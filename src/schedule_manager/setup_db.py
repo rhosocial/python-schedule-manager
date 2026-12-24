@@ -10,12 +10,16 @@ running the CLI by hand do exactly the same thing.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 from typing import Any
 
-from .config import configure_logging, get_db_config, get_identity_config
+from .config import (
+    configure_logging,
+    get_child_environment,
+    get_db_config,
+    get_identity_config,
+)
 
 
 class SchemaDeploy:
@@ -55,7 +59,13 @@ class SchemaDeploy:
             "--direction",
             direction,
         ]
-        subprocess.run(argv, env={**os.environ, **self.environment(config)}, check=True)
+        subprocess.run(
+            argv,
+            # The child inherits this process's environment, with the connection
+            # values resolved (and validated) by this service layered on top.
+            env=get_child_environment(self.environment(config)),
+            check=True,
+        )
 
 
 def main() -> None:

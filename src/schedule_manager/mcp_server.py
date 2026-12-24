@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -96,15 +95,6 @@ class _ProcessState:
 
 
 STATE = _ProcessState()
-
-
-def worker_count() -> int:
-    """Uvicorn worker processes. One worker is a single event loop on one core."""
-    try:
-        workers = int(os.environ.get("SCHEDULE_WORKERS", "1"))
-    except ValueError:
-        workers = 1
-    return max(1, workers)
 
 
 def _schedule_to_dict(s: Schedule) -> dict:
@@ -651,7 +641,7 @@ def run_server() -> None:
     server needs is ``workers * pool_max``.
     """
     server_config = get_server_config()
-    workers = worker_count()
+    workers = server_config.workers
 
     import uvicorn
 
@@ -664,7 +654,7 @@ def run_server() -> None:
             host=server_config.bind_host,
             port=server_config.bind_port,
             workers=workers,
-            log_level=os.environ.get("SCHEDULE_UVICORN_LOG_LEVEL", "warning"),
+            log_level=server_config.uvicorn_log_level,
         )
     else:
         uvicorn.run(
