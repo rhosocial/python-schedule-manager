@@ -2,10 +2,10 @@
 """This service's credential source: a bearer token from ``sm_api_tokens``.
 
 The only thing that decides who is calling.  It exists so the service can use
-``rhosocial.mcpserver``'s identity, ownership and isolation without adopting its
-OAuth machinery, and so the one credential check in this codebase has a single
-implementation -- ``User.resolve_token`` -- that the CLI, the HTTP path and this
-all go through.
+``rhosocial.agentplane``'s identity, ownership and isolation without adopting
+its OAuth machinery, and so the one credential check in this codebase has a
+single implementation -- ``User.resolve_token`` -- that the CLI, the HTTP path
+and this all go through.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from mcp.server.auth.provider import AccessToken
-from rhosocial.mcpserver import SELF_ISSUED, Principal
+from rhosocial.agentplane.security import SELF_ISSUED, Principal
 
 from schedule_manager.errors import ScheduleManagerError, Unauthenticated
 from schedule_manager.models.user import User
