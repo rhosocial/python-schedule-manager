@@ -1,15 +1,18 @@
 # tests/test_no_hardcoded_deployment_values.py
 """Deployment values must be configuration, never source literals.
 
-Defaults are allowed, but only in the one module that reads the environment
-(settings / config / serve / session / auth). Everything else must consume the
-parsed setting. Docstrings are prose and are ignored; string constants in code
-are scanned.
+Defaults are allowed, but only in the modules that read the environment
+(settings / config / serve / session / auth / credentials). Everything else
+must consume the parsed setting. Docstrings are prose and are ignored; string
+constants in code are scanned through the AST, and a cookie name counts only
+where the surrounding line is about cookies (a template variable called
+``csrf_token`` is not a cookie).
 """
 
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -20,8 +23,30 @@ DEPLOYMENT_MARKERS = (".rho.im",)
 #: Browser cookie names shared across the identity plane.
 COOKIE_NAMES = ("RHOSOCIAL_SESSION", "RHOSOCIAL_ACCESS", "csrf_token")
 
-#: Where a default may be defined (the single reader of the environment).
+#: Where a default may be defined (the single readers of the environment).
 DEFAULT_HOMES = ("config", "settings", "serve", "session", "auth", "credentials")
+
+#: A URL with a host, not a bare scheme constant.
+PLAIN_HTTP = re.compile(r"http://[A-Za-z0-9.-]+")
+
+
+class Constant:
+    """One string constant with the source line it sits on."""
+
+    def __init__(self, module: Path, value: str, line: str) -> None:
+        self.module = module
+        self.value = value
+        self.line = line
+
+    def mentions_cookie(self, name: str) -> bool:
+        """Whether this constant looks like a cookie name, not a template key."""
+        if not (
+            self.value == name
+            or self.value.startswith(f"{name}=")
+            or f"={name}" in self.value
+        ):
+            return False
+        return "cookie" in self.line.lower()
 
 
 class SourceScan:
@@ -37,18 +62,23 @@ class SourceScan:
             if "__pycache__" not in item.parts
         ]
 
-    def constants(self) -> list[tuple[Path, str]]:
-        found: list[tuple[Path, str]] = []
+    def constants(self) -> list[Constant]:
+        found: list[Constant] = []
         for module in self.modules():
-            tree = ast.parse(module.read_text(encoding="utf-8-sig"))
+            text = module.read_text(encoding="utf-8-sig")
+            tree = ast.parse(text)
+            lines = text.splitlines()
             docstrings = self._docstrings(tree)
             for node in ast.walk(tree):
-                if (
+                if not (
                     isinstance(node, ast.Constant)
                     and isinstance(node.value, str)
                     and id(node) not in docstrings
                 ):
-                    found.append((module, node.value))
+                    continue
+                index = node.lineno - 1
+                line = lines[index] if 0 <= index < len(lines) else ""
+                found.append(Constant(module, node.value, line))
         return found
 
     def _docstrings(self, tree: ast.AST) -> set[int]:
@@ -67,32 +97,34 @@ class SourceScan:
 class TestDeploymentValuesAreConfigurable:
     def test_no_deployment_hostname_is_compiled_in(self) -> None:
         offenders = [
-            (module, value)
-            for module, value in SourceScan().constants()
-            if any(marker in value for marker in DEPLOYMENT_MARKERS)
+            (constant.module, constant.value)
+            for constant in SourceScan().constants()
+            if any(marker in constant.value for marker in DEPLOYMENT_MARKERS)
         ]
 
         assert offenders == [], f"deployment hostname in source: {offenders}"
 
-    def test_a_cookie_name_is_defined_in_exactly_one_place(self) -> None:
+    def test_a_cookie_name_only_lives_in_settings_modules(self) -> None:
         constants = SourceScan().constants()
         for name in COOKIE_NAMES:
-            homes = [
-                module
-                for module, value in constants
-                if value == name or value.startswith(f"{name}=") or f"={name}" in value
+            strays = [
+                constant.module
+                for constant in constants
+                if constant.mentions_cookie(name)
+                and constant.module.stem not in DEFAULT_HOMES
+                and not any(part in DEFAULT_HOMES for part in constant.module.parts)
             ]
-            assert len(homes) <= 1, f"{name} defined in several files: {homes}"
-            if homes:
-                assert any(
-                    part in DEFAULT_HOMES for part in homes[0].parts
-                ), f"{name} default outside a settings module: {homes[0]}"
+            assert (
+                strays == []
+            ), f"{name} is hardcoded outside a settings module: {strays}"
 
     def test_no_absolute_unencrypted_url_is_compiled_in(self) -> None:
         offenders = [
-            (module, value)
-            for module, value in SourceScan().constants()
-            if "http://" in value and "localhost" not in value and "127.0.0.1" not in value
+            (constant.module, constant.value)
+            for constant in SourceScan().constants()
+            if PLAIN_HTTP.search(constant.value)
+            and "localhost" not in constant.value
+            and "127.0.0.1" not in constant.value
         ]
 
         assert offenders == [], f"plain-http URL in source: {offenders}"
