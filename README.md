@@ -74,7 +74,7 @@ cp .env.example .env
 ### 初始化与开户
 
 ```bash
-schedule-manager-setup-db      # 建表 + 建索引
+schedule-manager-setup-db      # 建表 + 建索引（后端 CLI 应用命名迁移）
 schedule-manager user open --username alice --label laptop
 ```
 
@@ -86,9 +86,9 @@ schedule-manager user open --username alice --label laptop
 ## 数据模型
 
 所有表都带 `sm_` 前缀：库可能与其它服务共用，`users` / `schedules` 这种名字别人也会用。
-表名只在 model 上声明一次（`__table_name__`），`schema/` 用 `Model.table_name()` 读回来而不是
+表名只在 model 上声明一次（`table_name()`），`schema/` 用 `Model.table_name()` 读回来而不是
 再抄一份字符串，索引名也由表名派生——PostgreSQL 的索引全在一个命名空间里，索引名撞车会
-让整个 `create_all` 挂掉。
+让整个 预置迁移 挂掉。
 
 | 表 | 关键列 | 说明 |
 |---|---|---|
@@ -291,7 +291,6 @@ setuptools 扫包要几分钟，在原生文件系统上是几秒。
 | ENV | 值 | 原因 |
 |---|---|---|
 | `SCHEDULE_BIND_HOST` | `0.0.0.0` | 默认是 `127.0.0.1`，容器内等于外部不可达 |
-| `SCHEDULE_AUTO_MIGRATE` | `0` | 多副本同时启动会抢 DDL 锁，schema 交给部署步骤 |
 | `HEALTHCHECK` | 打 `/healthz` | `python:3.12-slim` 里没有 curl |
 
 必须**运行时**传入的：
@@ -410,7 +409,7 @@ src/schedule_manager/
 ├── auth.py         # SDK TokenVerifier 薄适配器
 ├── manifest.py     # /.well-known/agent-app.json 的类型化清单模型
 ├── models/         # base.py / user.py / token.py / schedule.py
-├── schema/         # _column.py / users.py / tokens.py / schedules.py
+├── schema/         # queries.py / migrations.py / _column.py
 ├── mcp_server.py   # Streamable HTTP
 ├── cli.py          # CLI 入口
 └── setup_db.py     # 建表

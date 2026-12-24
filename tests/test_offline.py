@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 from pydantic import ValidationError
+from rhosocial.activerecord.backend.named_expression import resolve_named_expression
 
 from schedule_manager.config import ServerConfig
 from schedule_manager.errors import Unauthenticated
@@ -24,8 +25,9 @@ from schedule_manager.models import (
     hash_token,
 )
 from schedule_manager.models.user import validate_scopes
-from schedule_manager.schema import INDEX_EXPRESSIONS, TABLE_EXPRESSIONS
-
+from schedule_manager.schema import INDEX_EXPRESSIONS, TABLE_EXPRESSIONS, NamedQuery
+from schedule_manager.schema.migrations import CreateSchema
+from schedule_manager.schema.queries import CREATE_STATEMENTS
 
 # ── Identity context ─────────────────────────────────────────────────────────
 
@@ -232,6 +234,28 @@ class TestDDL:
             factory(offline_backend.dialect).to_sql()[0] for factory in INDEX_EXPRESSIONS
         )
         assert 'ix_sm_schedules_user' in names
+
+    def test_named_queries_resolve_by_their_dotted_name(self, offline_backend):
+        """The CLI addresses these by name; the tests must render the same objects."""
+        for _name, factory in TABLE_EXPRESSIONS:
+            statement = resolve_named_expression(
+                NamedQuery.qualified(factory), offline_backend.dialect
+            )
+            assert statement.to_sql() == factory(offline_backend.dialect).to_sql()
+
+    def test_migration_applies_the_same_named_queries(self, offline_backend):
+        """Provisioning is the ordered list, not a second copy of the schema."""
+        applied: list = []
+
+        class _ApplyRecorder:
+            dialect = offline_backend.dialect
+
+            def apply(self, expressions) -> None:
+                applied.extend(expressions)
+
+        CreateSchema().up(_ApplyRecorder())
+        assert len(applied) == len(CREATE_STATEMENTS)
+        assert all(statement.to_sql()[0] for statement in applied)
 
 
 # ── Model validation (no database) ────────────────────────────────────────────

@@ -3,10 +3,10 @@
 #   docker compose up -d --build
 #   docker compose run --rm app schedule-manager user open --username alice
 #
-# The `migrate` service exists because SCHEDULE_AUTO_MIGRATE=0 is baked into the
-# image: replicas boot at the same time, and every one of them issuing CREATE
-# TABLE IF NOT EXISTS against the same tables contends on the same locks.  Schema
-# changes are a deploy step, so it runs here, once, before the server starts.
+# The `migrate` service exists because provisioning is a deploy step: replicas
+# boot at the same time, and every one of them issuing CREATE TABLE IF NOT EXISTS
+# against the same tables contends on the same locks.  The service runs the named
+# migration once, through the PostgreSQL backend CLI, before the server starts.
 
 x-db-env: &db-env
   SCHEDULE_DB_HOST: postgres

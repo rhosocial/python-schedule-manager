@@ -1,12 +1,12 @@
-"""Shared DDL helpers.
+# src/schedule_manager/schema/_column.py
+"""Column definitions for the named DDL queries.
 
-``rhosocial-activerecord`` no longer generates DDL from a model: ``DDLSourceMixin``
-only collects and presents declarations, so building the statements is the
-consumer's job.  This package is that consumer — it binds column types to the
-active dialect and renders the expressions.
+``rhosocial-activerecord`` does not derive DDL from a model unless the model
+declares storage, so this package declares it: it binds PostgreSQL storage types
+to the dialect that will render them and assembles the constraint clauses.
 
-DDL is kept out of ``models/`` on purpose.  Models own the Python side; this
-package owns the SQL side.
+DDL is kept out of ``models/`` on purpose.  Models own the Python side; the
+named queries in :mod:`schedule_manager.schema.queries` own the SQL side.
 """
 
 from __future__ import annotations
@@ -14,107 +14,138 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Optional
 
 from rhosocial.activerecord.backend.expression import (
-    CreateIndexExpression,
-    DropTableExpression,
-)
-from rhosocial.activerecord.backend.expression.statements import (
     ColumnConstraint,
-    ColumnConstraintType,
+    ColumnDefaultConstraint,
     ColumnDefinition,
-    ReferentialAction,
+    ColumnForeignKeyConstraint,
+    ColumnNotNullConstraint,
+    ColumnPrimaryKeyConstraint,
+    ColumnUniqueConstraint,
+    CreateIndexStatement,
+    DropTableStatement,
 )
+from rhosocial.activerecord.backend.expression.objects import Index, Table
+from rhosocial.activerecord.backend.expression.statements import ReferentialAction
 
-if TYPE_CHECKING:
+if TYPE_CHECKING:  # pragma: no cover - typing only
     from rhosocial.activerecord.backend.expression.bases import SQLDialectBase
+    from rhosocial.activerecord.backend.expression.types import DataType
 
-TIMESTAMP = "TIMESTAMP WITH TIME ZONE"
 
+class ColumnClauses:
+    """Builders for the clauses one column definition is assembled from.
 
-def column(
-    dialect: "SQLDialectBase",
-    name: str,
-    sql_type: str,
-    *,
-    primary_key: bool = False,
-    not_null: bool = False,
-    unique: bool = False,
-    default: Any | None = None,
-    references: Optional[tuple[str, str]] = None,
-    on_delete: Optional[ReferentialAction] = None,
-) -> ColumnDefinition:
-    """Build one ``ColumnDefinition``.
-
-    ``references`` is ``(table, column)``; combined with ``on_delete`` it emits
-    a     column-level ``FOREIGN KEY``.
-
-    ``PRIMARY KEY`` and ``FOREIGN KEY`` are emitted *bare*, so the names gathered
-    for them here never reach the SQL — PostgreSQL picks ``<table>_<column>_pkey``
-    and ``_fkey``, which are unique because the table name is.  The names are still
-    set, since that is the shape the ORM's own DDL declarations use, but they are
-    built from the *column* name and are only accidentally unique: four tables in
-    this schema each carry a ``user_id``, so a formatter that began honouring them
-    would collide on ``fk_user_id`` before ``create_all`` finished.
-
-    So nothing here may rely on a constraint name.  A name that has to be unique
-    belongs in ``table_constraints`` with a name derived from the table, as
-    ``schema/tokens.py`` does for its composite primary key — which is exactly the
-    distinction that renaming a table exposed.
+    No value object of its own: the methods are pure translations from "what the
+    column is" to the clause nodes the dialect renders.
     """
-    constraints: list[ColumnConstraint] = []
-    if primary_key:
-        constraints.append(
-            ColumnConstraint(dialect, ColumnConstraintType.PRIMARY_KEY, name=f"pk_{name}")
-        )
-    if not_null:
-        constraints.append(ColumnConstraint(dialect, ColumnConstraintType.NOT_NULL))
-    if unique:
-        constraints.append(ColumnConstraint(dialect, ColumnConstraintType.UNIQUE))
-    if default is not None:
-        constraints.append(
-            ColumnConstraint(dialect, ColumnConstraintType.DEFAULT, default_value=default)
-        )
-    if references is not None:
-        table, target = references
-        constraints.append(
-            ColumnConstraint(
-                dialect,
-                ColumnConstraintType.FOREIGN_KEY,
-                name=f"fk_{name}",
-                foreign_key_reference=(table, [target]),
-                on_delete=on_delete,
+
+    @staticmethod
+    def definition(
+        dialect: "SQLDialectBase",
+        name: str,
+        data_type: "DataType",
+        *,
+        primary_key: bool = False,
+        not_null: bool = False,
+        unique: bool = False,
+        default: Any | None = None,
+        references: Optional[tuple[str, str]] = None,
+        on_delete: Optional[ReferentialAction] = None,
+    ) -> ColumnDefinition:
+        """Build one ``ColumnDefinition``.
+
+        ``references`` is ``(table, column)``; combined with ``on_delete`` it
+        emits a column-level ``FOREIGN KEY``.
+
+        ``PRIMARY KEY``, ``UNIQUE`` and ``FOREIGN KEY`` are emitted *anonymous*,
+        so PostgreSQL names them ``<table>_<column>_pkey`` / ``_key`` / ``_fkey``,
+        which are unique because the table name is.  A name spelled here would
+        be derived from the *column* alone and collide the moment two tables
+        share one — four tables in this schema each carry a ``user_id``.
+
+        So nothing here may rely on a constraint name.  A name that has to be
+        unique belongs in ``table_constraints`` with a name derived from the
+        table, as ``queries.create_token_scopes_table`` does for its composite
+        primary key — which is exactly the distinction that renaming a table
+        exposed.
+        """
+        constraints: list[ColumnConstraint] = []
+        if primary_key:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnPrimaryKeyConstraint(dialect))
             )
+        if not_null:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnNotNullConstraint(dialect))
+            )
+        if unique:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnUniqueConstraint(dialect))
+            )
+        if default is not None:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnDefaultConstraint(dialect, default))
+            )
+        if references is not None:
+            table, target = references
+            constraints.append(
+                ColumnConstraint(
+                    dialect,
+                    branch=ColumnForeignKeyConstraint(
+                        dialect,
+                        (Table(dialect, table), [target]),
+                        on_delete=on_delete,
+                    ),
+                )
+            )
+        return ColumnDefinition(
+            dialect,
+            name,
+            data_type,
+            constraints=constraints or None,
         )
-    return ColumnDefinition(
-        dialect,
-        name,
-        dialect.parse_type(sql_type),
-        constraints=constraints or None,
-    )
+
+    @staticmethod
+    def table(name: str, dialect: "SQLDialectBase") -> Table:
+        """The ``Table`` object a statement or a reference points at."""
+        return Table(dialect, name)
 
 
-def create_index(
-    dialect: "SQLDialectBase",
-    index_name: str,
-    table_name: str,
-    columns: list[str],
-    *,
-    unique: bool = False,
-) -> CreateIndexExpression:
-    """Build a standalone ``CREATE INDEX``.
+class StatementClauses:
+    """Builders for the statements that are not a column definition."""
 
-    Indexes cannot be inlined in ``CREATE TABLE`` — the formatter rejects that
-    with ``UnsupportedFeatureError`` (``dialect/mixins/ddl_table.py:613-620``).
-    """
-    return CreateIndexExpression(
-        dialect,
-        index_name,
-        table_name,
-        columns,
-        unique=unique,
-        if_not_exists=True,
-    )
+    @staticmethod
+    def create_index(
+        dialect: "SQLDialectBase",
+        index_name: str,
+        table_name: str,
+        columns: list[str],
+        *,
+        unique: bool = False,
+    ) -> CreateIndexStatement:
+        """Build a standalone ``CREATE INDEX IF NOT EXISTS``.
 
+        Index names are schema-global in PostgreSQL, which is why every one of
+        them carries the ``sm_`` prefix: another service sharing this database
+        would otherwise collide on creation and take the whole ``create_all``
+        down.
 
-def drop_table(dialect: "SQLDialectBase", table_name: str) -> DropTableExpression:
-    """Build ``DROP TABLE IF EXISTS``."""
-    return DropTableExpression(dialect=dialect, table=table_name, if_exists=True)
+        Indexes are not inlined in ``CREATE TABLE``: PostgreSQL's planner
+        suggests the split layout, and the statement refuses an inline index
+        unless the dialect suggests the single-statement one.
+        """
+        return CreateIndexStatement(
+            dialect,
+            index=Index(dialect, index_name),
+            table=Table(dialect, table_name),
+            columns=columns,
+            unique=unique,
+            if_not_exists=True,
+        )
+
+    @staticmethod
+    def drop_table(
+        dialect: "SQLDialectBase", table_name: str
+    ) -> DropTableStatement:
+        """Build ``DROP TABLE IF EXISTS``."""
+        return DropTableStatement(dialect, Table(dialect, table_name), if_exists=True)

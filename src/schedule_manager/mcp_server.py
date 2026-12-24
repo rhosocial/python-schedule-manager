@@ -41,7 +41,6 @@ from .errors import ScheduleManagerError
 from .identity import current_user_id
 from .manifest import ScheduleManifest
 from .models import SCOPES, Schedule, User
-from .schema import create_all
 
 MCP_PATH = ScheduleManifest.MCP_PATH
 MANIFEST_PATH = ScheduleManifest.PATH
@@ -89,11 +88,6 @@ class _ProcessState:
 STATE = _ProcessState()
 
 
-def auto_migrate() -> bool:
-    """Whether to ensure the schema on boot. Off means "run setup-db first"."""
-    return os.environ.get("SCHEDULE_AUTO_MIGRATE", "1") != "0"
-
-
 def worker_count() -> int:
     """Uvicorn worker processes. One worker is a single event loop on one core."""
     try:
@@ -129,14 +123,12 @@ async def lifespan(server: MCPServer) -> AsyncIterator[dict]:
     configure_logging()
     STATE.pool = await create_pool()
     try:
-        if not auto_migrate():
-            # Several instances booting at once would otherwise all issue
-            # CREATE TABLE IF NOT EXISTS and contend on the same locks. Schema
-            # changes belong in `schedule-manager-setup-db` as a deploy step.
-            log.info("skipping schema check (SCHEDULE_AUTO_MIGRATE is off)")
-        else:
-            async with connection(STATE.pool) as backend:
-                await create_all(backend)
+        # The schema is a deploy step (`schedule-manager-setup-db`, which applies
+        # the named migrations through the backend CLI), never a boot step: an
+        # application process that is allowed to write DDL turns every restart
+        # into a schema change, and several instances booting at once would
+        # contend on the same lock.
+        log.info("schema provisioning is the deploy step; nothing is created here")
         yield {}
     finally:
         await close_pool(STATE.pool)
