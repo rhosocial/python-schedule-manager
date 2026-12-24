@@ -1,29 +1,28 @@
-"""Authentication for the MCP server: credential checking and per-tool scopes.
+"""Which scope each MCP tool needs.
 
-Two distinct jobs, kept apart on purpose:
+One job: :data:`TOOL_SCOPES` answers "may this credential call this tool?"
+Enforcement does not live here.  It is agentplane's ``ScopeEnforcement`` at the
+ASGI layer, wired by ``build_mcp_app`` in :mod:`schedule_manager.mcp_server`,
+because an HTTP 403 is only producible there — a ``ServerMiddleware`` would
+surface as a JSON-RPC error under a 200, and no client can act on that.
 
-* :class:`TokenTableVerifier` answers "is this token valid, and who is it?"  It
-  is a thin adapter over :meth:`User.resolve_token`, which is the single
-  credential check in the codebase — a second implementation inevitably drifts,
-  and the copy that forgets ``revoked_at`` is a full authentication bypass.
-* :data:`TOOL_SCOPES` answers "may this token call this tool?"  Enforcement
-  lives in ``mcp_server._ScopeEnforcementMiddleware`` so that an insufficient
-  scope produces an HTTP 403, which is what a client can act on, rather than a
-  JSON-RPC error buried inside a 200.
+``whoami`` is the one tool that needs no scope: it reports the caller's own
+identity and reveals nothing about other users, so a credential with no grants
+must still be able to find out who it is.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextvars import ContextVar, Token
+
+from rhosocial.agentplane.security.scopes import NO_SCOPE
 
 from .models.user import READ, WRITE
 
 CLIENT_ID = "schedule-manager"
 
-#: Which scope each tool needs.  ``whoami`` reports the caller's own identity and
-#: reveals nothing about other users, so it needs no scope at all — a token with
-#: no grants must still be able to find out who it is.
+#: Which scope each tool needs.  ``whoami`` is absent on purpose and is
+#: declared as needing none in :data:`MCP_TOOL_SCOPES`.
 TOOL_SCOPES: Mapping[str, str] = {
     "get_schedule": READ,
     "list_schedules": READ,
@@ -34,68 +33,9 @@ TOOL_SCOPES: Mapping[str, str] = {
     "complete_schedule": WRITE,
 }
 
+#: The map the MCP assembly actually receives.  agentplane's policy refuses a
+#: ``tools/call`` whose name is absent from it, so every registered tool has to
+#: appear — including the one that needs no scope, spelled as ``NO_SCOPE``.
+MCP_TOOL_SCOPES: Mapping[str, str] = {**TOOL_SCOPES, "whoami": NO_SCOPE}
 
-def parse_bearer(header: str | None) -> str | None:
-    """Extract the credential from an ``Authorization: Bearer`` header."""
-    if not header:
-        return None
-    scheme, _, value = header.partition(" ")
-    if scheme.lower() != "bearer" or not value.strip():
-        return None
-    return value.strip()
-
-
-#: A credential resolved earlier in the *same request*, keyed by the exact token
-#: string that produced it.
-#:
-#: The scope gate has to resolve the token before it can know which scope the
-#: tool needs, and the SDK then asks the verifier about the same token again.
-#: Neither side can see the other's work, so the token was looked up twice per
-#: request — two borrows, two ``SELECT 1`` liveness probes, two round trips.
-#:
-#: This is a per-request memo, not a cache: it is never read across requests, so
-#: revocation and expiry semantics are unchanged.  The key is the presented
-#: token, so a request presenting a different credential can never pick up
-#: someone else's resolution.
-_resolved: ContextVar[tuple[str, object] | None] = ContextVar(
-    "schedule_manager_resolved_token", default=None
-)
-
-
-def publish_resolved(token: str, record) -> Token:
-    """Hand a just-resolved credential to whoever asks next in this request.
-
-    Returns a reset token so the caller can scope it to the downstream call
-    rather than leaving it set for the rest of the task.
-    """
-    return _resolved.set((token, record))
-
-
-def take_resolved(token: str):
-    """Return the record published for *token* in this request, or ``None``.
-
-    A miss — different token, never published, or already consumed — falls back
-    to a real lookup, so this can only ever save work, never change the answer.
-    """
-    entry = _resolved.get()
-    if entry is None:
-        return None
-    cached_token, record = entry
-    # Comparing the exact credential is the whole safety property here.
-    if not _constant_time_equals(cached_token, token):
-        return None
-    # Consume: a single request resolves once, and re-reading it would mask a
-    # second resolve_token call that should have been caught.
-    _resolved.set(None)
-    return record
-
-
-def clear_resolved(reset: Token) -> None:
-    """Undo :func:`publish_resolved` once the downstream call is done."""
-    _resolved.reset(reset)
-
-
-def _constant_time_equals(a: str, b: str) -> bool:
-    import hmac
-
-    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+__all__ = ["CLIENT_ID", "MCP_TOOL_SCOPES", "TOOL_SCOPES"]

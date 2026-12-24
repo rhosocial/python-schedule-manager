@@ -301,7 +301,11 @@ class IdentityConfig:
     issuer: str = ""
     audience: str = DEFAULT_IDENTITY_AUDIENCE
     jwks_uri: str = ""
-    resource: str = "http://127.0.0.1:8000/mcp"
+    #: RFC 8707 identifier of the MCP endpoint.  Empty means "derive it from
+    #: ``SCHEDULE_PUBLIC_URL`` at assembly time" (see :meth:`resource_url`),
+    #: which is what a deployment that never set
+    #: ``SCHEDULE_IDENTITY_RESOURCE`` wants.
+    resource: str = ""
 
     def __post_init__(self) -> None:
         if self.system not in IDENTITY_SYSTEMS:
@@ -311,7 +315,7 @@ class IdentityConfig:
             )
         if not self.audience.strip():
             object.__setattr__(self, "audience", DEFAULT_IDENTITY_AUDIENCE)
-        if not self.resource.strip() or urlsplit(self.resource).scheme not in {"http", "https"}:
+        if self.resource and urlsplit(self.resource).scheme not in {"http", "https"}:
             raise DatabaseError(
                 f"SCHEDULE_IDENTITY_RESOURCE={self.resource!r} is not an absolute "
                 "http(s) URL"
@@ -338,6 +342,24 @@ class IdentityConfig:
     def is_agentplane(self) -> bool:
         """Whether a central authorization server signs this deployment's tokens."""
         return self.system == IDENTITY_AGENTPLANE
+
+    def issuer_url(self, public_url: str) -> str:
+        """The issuer slot handed to the SDK's ``AuthSettings``.
+
+        Only its scheme-and-host half is used by the SDK, to build the
+        ``resource_metadata`` URL in a 401 challenge.  ``local`` mode has no
+        authorization server, so the deployment's own URL stands in — it is a
+        real, reachable origin, which is what the challenge argument must be.
+        """
+        if self.issuer:
+            return self.issuer.rstrip("/")
+        return public_url.rstrip("/")
+
+    def resource_url(self, public_url: str) -> str:
+        """The RFC 8707 identifier of the MCP endpoint."""
+        if self.resource:
+            return self.resource.rstrip("/")
+        return f"{public_url.rstrip('/')}/mcp"
 
 
 def get_identity_config() -> IdentityConfig:

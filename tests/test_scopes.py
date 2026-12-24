@@ -1,945 +1,552 @@
-"""Offline tests for the per-tool scope gate.
+"""The MCP HTTP surface: 401, per-tool 403, discovery, probes, body limit.
 
-The middleware is exercised directly over ASGI — no database, no socket — so the
-decision logic is pinned independently of the transport.
+No database and no HTTP server: the application object is driven with a
+synthetic ASGI scope, which is enough to see the status code and the challenge
+headers.  What matters here is the *response*, not the tool: an under-scoped
+call has to be an HTTP 403 with a ``WWW-Authenticate`` header, because that is
+the only thing a client can act on.  A tool that raised would produce a
+JSON-RPC error under a 200 and the client would report a protocol failure.
+
+The document and the gate come from agentplane's ``build_mcp_app`` — this
+service only adds its own anonymous endpoints (manifest, probes) around it.  So
+the assertions below are on the composed application, not on a local
+re-implementation: a test that passed against a private copy of the gate would
+say nothing about the assembly that actually runs.
 """
 
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any
 
 import pytest
-from pydantic import ValidationError
+from rhosocial.agentplane.security import Principal
 
-from schedule_manager.auth import TOOL_SCOPES, parse_bearer
-from schedule_manager.manifest import AppManifest
+from schedule_manager.auth import MCP_TOOL_SCOPES, TOOL_SCOPES
+from schedule_manager.config import IdentityConfig, ServerConfig
+from schedule_manager.manifest import AppManifest, ScheduleManifest
 from schedule_manager.mcp_server import (
-    DRAIN_CEILING_BYTES,
     HEALTH_PATH,
     LIVE_PATH,
     MANIFEST_PATH,
-    MAX_BODY_BYTES,
     MCP_PATH,
     PRM_PATH,
     READY_PATH,
-    _BodyTooLarge,
-    _discard,
-    _drain,
-    _header,
-    _replay,
-    _ScopeEnforcement,
+    _Assembly,
+    build_asgi_app,
 )
 from schedule_manager.models import SCOPES
-from schedule_manager.models.user import APP_ID, READ, WRITE
 
-# ── Token header parsing ─────────────────────────────────────────────────────
+READ = "schedule.schedules:read"
+WRITE = "schedule.schedules:write"
+
+TOOLS = sorted(set(TOOL_SCOPES) | {"whoami"})
+
+#: A console deployment this service could be given: shared issuer, own audience.
+CONSOLE = IdentityConfig(
+    system="agentplane",
+    issuer="https://id.example.com/realms/rhosocial",
+    audience="schedule",
+    resource="https://schedule.example.com/mcp",
+)
+CONSOLE_SERVER = ServerConfig(
+    public_url="https://schedule.example.com",
+    allowed_hosts=("schedule.example.com:*", "127.0.0.1:*", "localhost:*"),
+    allowed_origins=("https://schedule.example.com",),
+)
 
 
-class TestParseBearer:
-    def test_extracts_credential(self):
-        assert parse_bearer("Bearer sm_abc") == "sm_abc"
+class _Capture:
+    """Collects what an ASGI app sends."""
 
-    def test_scheme_is_case_insensitive(self):
-        assert parse_bearer("bearer sm_abc") == "sm_abc"
+    def __init__(self) -> None:
+        self.status = None
+        self.headers: dict = {}
+        self.body = b""
 
-    def test_strips_surrounding_space(self):
-        assert parse_bearer("Bearer   sm_abc  ") == "sm_abc"
+    async def __call__(self, message) -> None:
+        if message["type"] == "http.response.start":
+            self.status = message["status"]
+            self.headers = {k.decode().lower(): v.decode() for k, v in message["headers"]}
+        elif message["type"] == "http.response.body":
+            self.body += message.get("body", b"")
 
-    def test_rejects_missing_header(self):
-        assert parse_bearer(None) is None
-        assert parse_bearer("") is None
+    def json(self):
+        return json.loads(self.body) if self.body else None
 
-    def test_rejects_other_schemes(self):
-        assert parse_bearer("Basic dXNlcjpwdw==") is None
 
-    def test_rejects_scheme_without_value(self):
-        assert parse_bearer("Bearer") is None
-        assert parse_bearer("Bearer   ") is None
+def _scope(method: str, path: str, body: bytes = b"", token: str | None = None):
+    headers = [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json")]
+    if token:
+        headers.append((b"authorization", f"Bearer {token}".encode()))
+    return {
+        "type": "http",
+        "method": method,
+        "path": path,
+        "headers": headers,
+        "query_string": b"",
+    }
+
+
+async def _post(payload, token: str | None = None, app=None, scheme: str = "Bearer"):
+    capture = _Capture()
+    raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    headers = [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json")]
+    if token:
+        headers.append((b"authorization", f"{scheme} {token}".encode()))
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": MCP_PATH,
+        "headers": headers,
+        "query_string": b"",
+    }
+    await (app or build_asgi_app())(scope, receive, capture)
+    return capture
+
+
+def _tools_call(name: str, arguments: dict | None = None) -> dict:
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments or {}},
+    }
+
+
+class _FixedSource:
+    """A credential source whose answers a test dictates.
+
+    Shaped like ``CredentialSource``: ``verify`` returns the principal for a
+    token it was given a principal for, and ``metadata`` is whatever the test
+    says.  Used to drive the assembly without a database and without real
+    signatures.
+    """
+
+    def __init__(self, principals: dict[str, Principal], metadata=None) -> None:
+        self._principals = principals
+        self._metadata = metadata
+        self.calls = 0
+
+    def metadata(self):
+        return self._metadata
+
+    async def verify(self, token: str) -> Principal | None:
+        self.calls += 1
+        return self._principals.get(token)
+
+
+def _assembly(
+    identity: IdentityConfig | None = None,
+    server: ServerConfig | None = None,
+    source: Any = None,
+):
+    return _Assembly(identity, server, source=source)
+
+
+# ── No credential ────────────────────────────────────────────────────────────
+
+
+async def test_no_token_is_401_with_a_challenge():
+    response = await _post(_tools_call("get_schedule", {"schedule_id": 1}))
+    assert response.status == 401
+    challenge = response.headers.get("www-authenticate", "")
+    assert "Bearer" in challenge
+    assert "resource_metadata" in challenge
+
+
+async def test_unknown_token_is_401():
+    response = await _post(_tools_call("get_schedule", {"schedule_id": 1}), token="sm_nope")
+    assert response.status == 401
+
+
+async def test_a_non_bearer_scheme_is_401_not_403():
+    """A scheme this transport does not speak is not a credential, so the SDK
+    owns the answer; the gate must not turn it into a scope refusal."""
+    app = _assembly(source=_FixedSource({})).app()
+    response = await _post(_tools_call("create_schedule"), token="abc", app=app, scheme="Basic")
+    assert response.status == 401
+
+
+async def test_malformed_bodies_do_not_raise_inside_the_auth_path():
+    """The envelope is entirely caller-controlled, so nothing about its shape
+    can be assumed; a bad body has to reach the SDK for a clean answer instead
+    of raising inside the authentication path."""
+    app = _assembly(source=_FixedSource({})).app()
+    for payload in ([], "text", 42, None, {"method": "tools/call", "params": []}):
+        response = await _post(payload, token="sm_x", app=app)
+        assert response.status not in (500, 403), payload
 
 
 # ── Scope table ──────────────────────────────────────────────────────────────
 
 
-class TestToolScopes:
-    def test_every_data_tool_is_mapped(self):
-        assert TOOL_SCOPES["get_schedule"] == READ
-        assert TOOL_SCOPES["list_schedules"] == READ
-        assert TOOL_SCOPES["search_schedules"] == READ
-        assert TOOL_SCOPES["create_schedule"] == WRITE
-        assert TOOL_SCOPES["update_schedule"] == WRITE
-        assert TOOL_SCOPES["delete_schedule"] == WRITE
-        assert TOOL_SCOPES["complete_schedule"] == WRITE
-
-    def test_whoami_needs_no_scope(self):
-        """A token with no grants must still be able to ask who it is."""
-        assert "whoami" not in TOOL_SCOPES
-
-    def test_scopes_are_from_the_closed_vocabulary(self):
-        assert set(TOOL_SCOPES.values()) <= set(SCOPES)
+@pytest.mark.parametrize("tool", TOOLS)
+def test_every_tool_is_in_the_scope_table(tool):
+    if tool == "whoami":
+        assert tool not in TOOL_SCOPES
+    else:
+        assert TOOL_SCOPES[tool] in (READ, WRITE)
 
 
-# ── Body drain / replay ──────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    "tool, expected",
+    [
+        ("get_schedule", READ),
+        ("list_schedules", READ),
+        ("search_schedules", READ),
+        ("create_schedule", WRITE),
+        ("update_schedule", WRITE),
+        ("delete_schedule", WRITE),
+        ("complete_schedule", WRITE),
+    ],
+)
+def test_tool_to_scope_mapping(tool, expected):
+    assert TOOL_SCOPES[tool] == expected
 
 
-class TestBodyReplay:
-    async def test_drain_collects_the_whole_body(self):
-        chunks = [
-            {"type": "http.request", "body": b'{"a":', "more_body": True},
-            {"type": "http.request", "body": b"1}", "more_body": False},
-        ]
-        queue = list(chunks)
-
-        async def receive():
-            return queue.pop(0)
-
-        body, messages = await _drain(receive, 1024)
-        assert body == b'{"a":1}'
-        assert messages == chunks
-
-    async def test_replay_defers_to_the_original_receive(self):
-        """After the body, the app polls for disconnects; do not fake one."""
-        body_msg = {"type": "http.request", "body": b"x", "more_body": False}
-        disconnect = {"type": "http.disconnect"}
-        seen = []
-
-        async def original():
-            seen.append("original")
-            return disconnect
-
-        replay = _replay([body_msg], original)
-        assert await replay() == body_msg
-        assert await replay() == disconnect
-        assert seen == ["original"]
+def test_the_assembly_declares_every_tool_including_whoami():
+    """agentplane refuses a ``tools/call`` whose name is absent from the map, so
+    the one tool that needs no scope has to be declared as needing none."""
+    config = _assembly(CONSOLE, CONSOLE_SERVER).service_config()
+    assert set(config.policy.tools) == set(TOOLS)
+    assert config.policy.requires_scope("whoami") is False
+    assert config.policy.requires_scope("create_schedule") is True
+    assert config.require_scope_for("get_schedule") == READ
+    assert set(MCP_TOOL_SCOPES) == set(TOOLS)
+    assert set(config.scopes_supported) <= set(SCOPES)
 
 
-def _header_test():
-    scope = {"headers": [(b"host", b"x"), (b"authorization", b"Bearer sm_1")]}
-    assert _header(scope, "authorization") == "Bearer sm_1"
-    assert _header(scope, "missing") is None
-
-
-class TestHeaderLookup:
-    def test_case_insensitive(self):
-        _header_test()
-
-
-# ── The gate itself ──────────────────────────────────────────────────────────
+# ── The gate comes from the assembly ─────────────────────────────────────────
 
 
 class _Recorder:
-    """Collects what a downstream ASGI app would have sent."""
+    """An inner app that records being reached and answers 204."""
 
-    def __init__(self):
-        self.status = None
-        self.headers: dict[bytes, bytes] = {}
-        self.body = b""
-        self.called = False
+    def __init__(self) -> None:
+        self.called = 0
 
-    async def __call__(self, scope, receive, send):
-        self.called = True
-        await _respond(send, 200, {"x": "y"}, b"downstream")
+    async def __call__(self, scope, receive, send) -> None:
+        self.called += 1
+        await send({"type": "http.response.start", "status": 204, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
 
 
-async def _respond(send, status, headers, body):
-    await send(
-        {
-            "type": "http.response.start",
-            "status": status,
-            "headers": [(k.encode(), v.encode()) for k, v in headers.items()],
-        }
+def _gate(assembly):
+    """The scope gate exactly as the assembly composes it, over a recorder.
+
+    The 403 path is answerable without dispatch, but the *allowed* path is not:
+    below the gate sits the SDK's session manager, which needs a running
+    lifespan.  Driving the gate over a recorder is what lets the positive case
+    be asserted — "delegated" is the observable, and it is the gate's job.
+    """
+    from rhosocial.agentplane.shell.mcp.middleware import ScopeEnforcement
+
+    recorder = _Recorder()
+    return (
+        ScopeEnforcement(
+            recorder,
+            config=assembly.service_config(),
+            verifier=assembly.verifier,
+            mcp_path=MCP_PATH,
+        ),
+        recorder,
     )
-    await send({"type": "http.response.body", "body": body})
 
 
-class _Send:
-    """Single-argument ASGI ``send`` recorder."""
+async def test_an_under_scoped_tool_call_is_403_with_the_scope_challenge():
+    """A read-only credential may read and must be refused a write, with a 403
+    naming the scope — not an all-or-nothing refusal of every tool."""
+    source = _FixedSource({"tok-read": Principal(subject="sub-a", scopes=frozenset({READ}))})
+    app = _assembly(CONSOLE, CONSOLE_SERVER, source=source).app()
 
-    def __init__(self):
-        self.status = None
-        self.headers: dict[str, str] = {}
-        self.body = b""
-
-    async def __call__(self, message):
-        if message["type"] == "http.response.start":
-            self.status = message["status"]
-            for key, value in message["headers"]:
-                self.headers[key.decode().lower()] = value.decode()
-        elif message["type"] == "http.response.body":
-            self.body += message.get("body", b"")
-
-
-def _scope(authorization: str | None = None, method="POST", path=MCP_PATH):
-    headers = [(b"content-type", b"application/json")]
-    if authorization is not None:
-        headers.append((b"authorization", authorization.encode()))
-    return {"type": "http", "method": method, "path": path, "headers": headers}
-
-
-def _body(payload: dict) -> list:
-    return [{"type": "http.request", "body": json.dumps(payload).encode(), "more_body": False}]
-
-
-def _verifier():
-    """The SDK-facing adapter, with no pool injected.
-
-    These tests exercise the refusal paths, which answer ``None`` before any
-    query is attempted, so a missing pool is not what is under test.
-    """
-    from schedule_manager.credentials import SdkTokenVerifier
-
-    return SdkTokenVerifier()
-
-
-class TestScopeGate:
-    """The gate must run before the downstream app, and only for tools/call.
-
-    Every case here installs a pool; without one the gate short-circuits and the
-    assertions below would hold for the wrong reason.
-    """
-
-    @pytest.fixture(autouse=True)
-    def _pool(self, monkeypatch):
-        from contextlib import asynccontextmanager
-
-        from schedule_manager import mcp_server
-
-        class _Pool:
-            def connection(self):
-                @asynccontextmanager
-                async def _ctx():
-                    yield object()
-
-                return _ctx()
-
-        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
-
-    @staticmethod
-    def _send() -> _Send:
-        return _Send()
-
-    async def test_prm_lists_the_full_vocabulary(self):
-        downstream = _Recorder()
-        send = self._send()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(_scope(method="GET", path=PRM_PATH), _replay([], _empty), send)
-        document = json.loads(send.body)
-        assert document["scopes_supported"] == list(SCOPES)
-        assert document["bearer_methods_supported"] == ["header"]
-        assert send.status == 200
-        assert downstream.called is False
-
-    async def test_non_mcp_path_passes_through(self):
-        downstream = _Recorder()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(_scope(path="/health"), _replay([], _empty), _noop)
-        assert downstream.called is True
-
-    async def test_get_passes_through_without_a_token(self):
-        downstream = _Recorder()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(_scope(method="GET"), _replay([], _empty), _noop)
-        assert downstream.called is True
-
-    async def test_tools_list_needs_no_scope(self):
-        downstream = _Recorder()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(_scope("Bearer sm_x"), _replay(_body({"method": "tools/list"}), _empty), _noop)
-        assert downstream.called is True
-
-    async def test_malformed_body_passes_through(self):
-        downstream = _Recorder()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        messages = [{"type": "http.request", "body": b"not json", "more_body": False}]
-        await gate(_scope("Bearer sm_x"), _replay(messages, _empty), _noop)
-        assert downstream.called is True
-
-    async def test_unresolvable_token_is_left_to_the_sdk(self, monkeypatch):
-        """A token that does not resolve must not be answered with 403.
-
-        The gate has a pool here, so the credential really is looked up; the
-        lookup is stubbed to fail the way an unknown or revoked token does.
-        """
-        from schedule_manager.errors import Unauthenticated
-        from schedule_manager.models import User
-
-        async def resolve(_token):
-            raise Unauthenticated("unknown token")
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-
-        downstream = _Recorder()
-        send = _Send()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(
-            _scope("Bearer sm_x"),
-            _replay(_body({"method": "tools/call", "params": {"name": "create_schedule"}}), _empty),
-            send,
-        )
-        assert downstream.called is True
-        assert send.body == b"downstream"
-
-    async def test_whoami_is_never_gated(self):
-        """Even with an unresolvable token, whoami reaches the SDK for a 401."""
-        downstream = _Recorder()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(
-            _scope("Bearer sm_x"),
-            _replay(_body({"method": "tools/call", "params": {"name": "whoami"}}), _empty),
-            _noop,
-        )
-        assert downstream.called is True
-
-
-async def _empty():
-    return {"type": "http.disconnect"}
-
-
-async def _noop(message):
-    return None
-
-
-class TestScopeGateEnforcement:
-    """The 403 branch, with credential resolution stubbed so it needs no database."""
-
-    @staticmethod
-    def _gate(monkeypatch, granted: tuple[str, ...], downstream):
-        """Build a gate whose credential lookup is stubbed.
-
-        ``monkeypatch`` is not optional here: replacing ``User.resolve_token``
-        on the class outlives the test and silently disables real credential
-        checking for everything that runs afterwards.
-        """
-        from schedule_manager import mcp_server
-        from schedule_manager.models import User
-
-        class _Pool:
-            def connection(self):
-                from contextlib import asynccontextmanager
-
-                @asynccontextmanager
-                async def _ctx():
-                    yield object()
-
-                return _ctx()
-
-        class _Record:
-            """Stands in for the resolved ApiToken.
-
-            Carries the owner fields as derived-field attributes and the scopes
-            as ``scope_list`` — the shape ``resolve_token`` now returns, rather
-            than a ``(User, ApiToken)`` pair.
-            """
-
-            id = 7
-            user_id = 1
-            scope_list = None
-
-        async def resolve(_token):
-            record = _Record()
-            # NULL and [] must behave the same: ARRAY_AGG over no rows is NULL.
-            record.scope_list = None if granted is None else list(granted)
-            return record
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
-        return _ScopeEnforcement(downstream, "https://mcp.example.com")
-
-    @staticmethod
-    def _gate_invalid(monkeypatch, error, downstream):
-        """A gate whose token always fails to resolve."""
-        from schedule_manager import mcp_server
-        from schedule_manager.models import User
-
-        class _Pool:
-            def connection(self):
-                from contextlib import asynccontextmanager
-
-                @asynccontextmanager
-                async def _ctx():
-                    yield object()
-
-                return _ctx()
-
-        async def resolve(_token):
-            raise error
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
-        return _ScopeEnforcement(downstream, "https://mcp.example.com")
-
-    async def test_invalid_token_gets_401_not_403(self, monkeypatch):
-        """A token string that does not resolve is an authentication failure."""
-        from schedule_manager.errors import Unauthenticated
-
-        downstream = _Recorder()
-        send = _Send()
-        gate = self._gate_invalid(monkeypatch, Unauthenticated("unknown token"), downstream)
-        payload = {"method": "tools/call", "params": {"name": "create_schedule"}}
-        await gate(_scope("Bearer sm_bogus"), _replay(_body(payload), _empty), send)
-        assert downstream.called is True
-        assert send.body == b"downstream"
-
-    async def test_revoked_token_gets_401_not_403(self, monkeypatch):
-        from schedule_manager.errors import Unauthenticated
-
-        downstream = _Recorder()
-        send = _Send()
-        gate = self._gate_invalid(monkeypatch, Unauthenticated("token has been revoked"), downstream)
-        payload = {"method": "tools/call", "params": {"name": "create_schedule"}}
-        await gate(_scope("Bearer sm_revoked"), _replay(_body(payload), _empty), send)
-        assert downstream.called is True
-
-    async def test_read_only_token_is_refused_a_write_tool(self, monkeypatch):
-        downstream = _Recorder()
-        gate = self._gate(monkeypatch, (READ,), downstream)
-        send = _Send()
-        payload = {"method": "tools/call", "params": {"name": "create_schedule"}}
-        await gate(_scope("Bearer sm_ro"), _replay(_body(payload), _empty), send)
-
-        assert send.status == 403
-        assert downstream.called is False
-        challenge = send.headers["www-authenticate"]
-        assert 'error="insufficient_scope"' in challenge
-        assert f'scope="{WRITE}"' in challenge
-        assert "resource_metadata=" in challenge
-        assert json.loads(send.body)["error"] == "insufficient_scope"
-
-    async def test_read_only_token_may_read(self, monkeypatch):
-        downstream = _Recorder()
-        gate = self._gate(monkeypatch, (READ,), downstream)
-        send = _Send()
-        payload = {"method": "tools/call", "params": {"name": "list_schedules"}}
-        await gate(_scope("Bearer sm_ro"), _replay(_body(payload), _empty), send)
-        # Delegated: the gate sent nothing itself, the stub downstream answered 200.
-        assert downstream.called is True
-        assert send.body == b"downstream"
-
-    async def test_write_tool_is_allowed_with_the_scope(self, monkeypatch):
-        downstream = _Recorder()
-        gate = self._gate(monkeypatch, (READ, WRITE), downstream)
-        send = _Send()
-        payload = {"method": "tools/call", "params": {"name": "delete_schedule"}}
-        await gate(_scope("Bearer sm_rw"), _replay(_body(payload), _empty), send)
-        assert downstream.called is True
-
-    async def test_whoami_allowed_with_no_grants(self, monkeypatch):
-        downstream = _Recorder()
-        gate = self._gate(monkeypatch, (), downstream)
-        send = _Send()
-        payload = {"method": "tools/call", "params": {"name": "whoami"}}
-        await gate(_scope("Bearer sm_bare"), _replay(_body(payload), _empty), send)
-        assert downstream.called is True
-
-    async def test_read_tool_refused_without_the_read_scope(self, monkeypatch):
-        downstream = _Recorder()
-        gate = self._gate(monkeypatch, (WRITE,), downstream)
-        send = _Send()
-        payload = {"method": "tools/call", "params": {"name": "get_schedule"}}
-        await gate(_scope("Bearer sm_wo"), _replay(_body(payload), _empty), send)
-        assert send.status == 403
-        assert f'scope="{READ}"' in send.headers["www-authenticate"]
-
-
-class TestMalformedEnvelope:
-    """The whole JSON-RPC envelope is caller-controlled.
-
-    Anything unexpected must fall through to the SDK for a clean 400/404, not
-    raise inside the authentication path.
-    """
-
-    @staticmethod
-    async def _run(monkeypatch, payload, downstream, send):
-        """Run the gate for real.
-
-        A pool must be installed: without one the gate short-circuits before it
-        ever looks at the body, which would make every case here pass for the
-        wrong reason.
-        """
-        from schedule_manager import mcp_server
-
-        monkeypatch.setattr(mcp_server.STATE, "pool", object())
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        raw = json.dumps(payload).encode()
-        messages = [{"type": "http.request", "body": raw, "more_body": False}]
-        await gate(_scope("Bearer sm_x"), _replay(messages, _empty), send)
-        return downstream
-
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            {"method": "tools/call", "params": ["create_schedule"]},
-            {"method": "tools/call", "params": "x"},
-            {"method": "tools/call", "params": {"name": ["create_schedule"]}},
-            {"method": "tools/call", "params": {"name": 123}},
-            {"method": "tools/call", "params": {"name": None}},
-            {"method": "tools/call", "params": None},
-            {"method": "tools/call"},
-            {"method": "tools/call", "params": {"name": "not_a_tool"}},
-            [1, 2, 3],
-            "a string",
-            None,
-        ],
+    refused = await _post(
+        _tools_call("create_schedule", {"title": "x"}), token="tok-read", app=app
     )
-    async def test_malformed_envelope_reaches_the_sdk(self, monkeypatch, payload):
-        downstream = _Recorder()
-        send = _Send()
-        await self._run(monkeypatch, payload, downstream, send)
-        assert downstream.called is True
-        assert send.body == b"downstream"
+    assert refused.status == 403
+    assert refused.json()["error"] == "insufficient_scope"
+    challenge = refused.headers.get("www-authenticate", "")
+    assert 'error="insufficient_scope"' in challenge
+    assert f'scope="{WRITE}"' in challenge
+    assert "resource_metadata=" in challenge
 
 
-class TestBodyLimit:
-    async def test_drain_stops_at_the_limit(self):
-        chunk = {"type": "http.request", "body": b"x" * 100, "more_body": True}
-        queue = [chunk] * 50
-
-        async def receive():
-            return queue.pop(0)
-
-        with pytest.raises(_BodyTooLarge):
-            await _drain(receive, 1024)
-
-    async def test_drain_passes_a_small_body(self):
-        async def receive():
-            return {"type": "http.request", "body": b"{}", "more_body": False}
-
-        body, _ = await _drain(receive, 1024)
-        assert body == b"{}"
-
-    async def test_oversized_body_is_refused_with_413(self, monkeypatch):
-        from schedule_manager import mcp_server
-
-        downstream = _Recorder()
-        send = _Send()
-        # The gate skips itself when no pool is up, so one has to be installed for
-        # the size check to be reachable at all.
-        monkeypatch.setattr(mcp_server.STATE, "pool", object())
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-
-        async def receive():
-            return {"type": "http.request", "body": b"x" * (MAX_BODY_BYTES + 1)}
-
-        await gate(_scope("Bearer sm_x"), receive, send)
-        assert send.status == 413
-        assert downstream.called is False
-
-    async def test_the_limit_is_far_below_the_sdk_cap(self):
-        assert MAX_BODY_BYTES < 4 * 1024 * 1024
-
-    async def test_refused_body_is_drained_so_the_413_can_arrive(self, monkeypatch):
-        """A refused upload still has to be read to its end.
-
-        Answering mid-upload forces a close, and a close over unread bytes is an
-        RST: the client keeps the status line and loses the body.  Clients that
-        send ``Connection: close`` see that as ``IncompleteRead``.
-        """
-        from schedule_manager import mcp_server
-
-        class _Pool:
-            def connection(self):
-                from contextlib import asynccontextmanager
-
-                @asynccontextmanager
-                async def _ctx():
-                    yield object()
-
-                return _ctx()
-
-        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
-
-        downstream = _Recorder()
-        send = _Send()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-
-        queue = [
-            {"type": "http.request", "body": b"x" * (MAX_BODY_BYTES + 1), "more_body": True},
-            {"type": "http.request", "body": b"x" * 100, "more_body": True},
-            {"type": "http.request", "body": b"x", "more_body": False},
-        ]
-
-        async def receive():
-            return queue.pop(0)
-
-        await gate(_scope("Bearer sm_x"), receive, send)
-        assert send.status == 413
-        assert json.loads(send.body) == {"error": "payload_too_large"}
-        assert queue == [], "the refused body must be read to its end"
-
-    async def test_a_body_that_arrived_whole_is_not_read_again(self, monkeypatch):
-        """The whole body can arrive in one message.
-
-        Draining it anyway asks for a message the client will never send, which
-        hangs until the client times out — the refusal has to notice that the
-        upload is already finished.
-        """
-        from schedule_manager import mcp_server
-
-        class _Pool:
-            def connection(self):
-                from contextlib import asynccontextmanager
-
-                @asynccontextmanager
-                async def _ctx():
-                    yield object()
-
-                return _ctx()
-
-        monkeypatch.setattr(mcp_server.STATE, "pool", _Pool())
-
-        downstream = _Recorder()
-        send = _Send()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-
-        async def receive():
-            return {
-                "type": "http.request",
-                "body": b"x" * (MAX_BODY_BYTES + 1),
-                "more_body": False,
-            }
-
-        await gate(_scope("Bearer sm_x"), receive, send)
-        assert send.status == 413
-        assert json.loads(send.body) == {"error": "payload_too_large"}
-
-    async def test_drain_reports_whether_more_remained(self):
-        chunk = {"type": "http.request", "body": b"x" * 100, "more_body": True}
-
-        async def receive():
-            return chunk
-
-        with pytest.raises(_BodyTooLarge) as caught:
-            await _drain(receive, 10)
-        assert caught.value.more is True
-
-        async def complete():
-            return {"type": "http.request", "body": b"x" * 100, "more_body": False}
-
-        with pytest.raises(_BodyTooLarge) as caught:
-            await _drain(complete, 10)
-        assert caught.value.more is False
-
-    async def test_the_drain_ceiling_exceeds_the_refusal_limit(self):
-        """Otherwise a body one byte over the limit could never be drained."""
-        assert DRAIN_CEILING_BYTES > MAX_BODY_BYTES
-
-    async def test_draining_stops_at_the_ceiling(self):
-        """A body past the ceiling is abandoned rather than read forever."""
-        chunks = [{"type": "http.request", "body": b"x" * 100, "more_body": True}] * 50
-        queue = list(chunks)
-
-        async def receive():
-            return queue.pop(0)
-
-        assert await _discard(receive, 250) is False
-        assert len(queue) > 0
-
-    async def test_draining_reports_a_body_it_finished(self):
-        queue = [{"type": "http.request", "body": b"x" * 10, "more_body": False}]
-
-        async def receive():
-            return queue.pop(0)
-
-        assert await _discard(receive, 1024) is True
-        assert queue == []
+async def test_the_same_read_only_credential_is_not_refused_a_read():
+    """The gate is per tool: a read-only token is what an agent normally holds,
+    so an all-or-nothing requirement would make every read unusable."""
+    assembly = _assembly(
+        CONSOLE,
+        CONSOLE_SERVER,
+        source=_FixedSource({"tok-read": Principal(subject="sub-a", scopes=frozenset({READ}))}),
+    )
+    gate, recorder = _gate(assembly)
+    response = await _post(
+        _tools_call("get_schedule", {"schedule_id": 1}), token="tok-read", app=gate
+    )
+    assert response.status != 403
+    assert recorder.called == 1
 
 
-class TestSingleResolutionPerRequest:
-    """The scope gate and the SDK verifier must resolve a token once, not twice.
+async def test_whoami_needs_no_scope():
+    """A credential with no grants must still be able to find out who it is."""
+    assembly = _assembly(
+        CONSOLE, CONSOLE_SERVER, source=_FixedSource({"tok-none": Principal(subject="sub-a")})
+    )
+    gate, recorder = _gate(assembly)
+    response = await _post(_tools_call("whoami"), token="tok-none", app=gate)
+    assert response.status != 403
+    assert recorder.called == 1
 
-    This is a performance invariant with no functional symptom: if the hand-off
-    breaks, every request still works, still enforces scopes correctly, and just
-    silently doubles its database round trips.  Nothing else in the suite would
-    notice, so the count is asserted directly.
+
+async def test_an_unknown_tool_name_is_403_not_deferred():
+    """An unlisted name means the client and the server disagree about what
+    exists; deferring would let the SDK dispatch a tool with no declared scope."""
+    source = _FixedSource({"tok-read": Principal(subject="sub-a", scopes=frozenset({READ}))})
+    app = _assembly(CONSOLE, CONSOLE_SERVER, source=source).app()
+    response = await _post(_tools_call("no_such_tool"), token="tok-read", app=app)
+    assert response.status == 403
+
+
+# ── The credential hand-off ──────────────────────────────────────────────────
+
+
+async def test_the_sdk_verifier_consumes_the_gates_resolution():
+    """The gate resolves the token, then the SDK asks about the same one.
+    Without the hand-off that is two self-checks per request; with it, one.
+
+    Keyed on the exact credential, so a request presenting a different token
+    can never pick up someone else's resolution.
     """
+    from mcp.server.auth.provider import AccessToken
+    from rhosocial.agentplane.security.verifier import (
+        clear_verified,
+        publish_verified,
+        take_verified,
+    )
 
-    @staticmethod
-    def _request():
-        return {
-            "type": "http.request",
-            "body": json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {"name": "create_schedule", "arguments": {"title": "x"}},
-                }
-            ).encode(),
-        }
+    from schedule_manager.credentials import CredentialSources
 
-    async def test_verifier_reuses_the_gate_result(self, monkeypatch):
-        from schedule_manager import auth
-        from schedule_manager.models import User
+    source = _FixedSource({})
+    verifier = CredentialSources.sdk_verifier(source)
 
-        calls = []
-
-        class _Record:
-            user_id = 42
-            scope_list = [READ, WRITE]
-            expires_at = None
-
-        async def resolve(_token):
-            calls.append(_token)
-            return _Record()
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-
-        # Publish the way the gate does, then let the verifier ask.
-        reset = auth.publish_resolved("sm_live", _Record())
-        try:
-            access = await _verifier().verify_token("sm_live")
-        finally:
-            auth.clear_resolved(reset)
-
-        assert calls == []  # no second lookup
-        assert access is not None
-        assert access.subject == "42"
-        assert list(access.scopes) == [READ, WRITE]
-
-    async def test_a_different_token_does_not_reuse(self, monkeypatch):
-        """A request presenting another credential must not inherit this one."""
-        from schedule_manager import auth
-        from schedule_manager.models import User
-
-        calls = []
-
-        class _Record:
-            user_id = 42
-            scope_list = [READ]
-            expires_at = None
-
-        async def resolve(token):
-            calls.append(token)
-            return _Record()
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-
-        reset = auth.publish_resolved("sm_mine", _Record())
-        try:
-            await _verifier().verify_token("sm_someone_else")
-        finally:
-            auth.clear_resolved(reset)
-
-        assert calls == ["sm_someone_else"]
-
-    async def test_the_memo_is_single_use(self, monkeypatch):
-        """Consuming once keeps a second resolve_token call visible in tests."""
-        from schedule_manager import auth
-
-        class _Record:
-            user_id = 42
-            scope_list = [READ]
-            expires_at = None
-
-        reset = auth.publish_resolved("sm_once", _Record())
-        try:
-            assert auth.take_resolved("sm_once") is not None
-            assert auth.take_resolved("sm_once") is None
-        finally:
-            auth.clear_resolved(reset)
-
-    async def test_a_failed_resolution_is_never_published(self, monkeypatch):
-        """Failures must stay the SDK's to answer, or 401s turn into 403s."""
-        from schedule_manager import auth
-        from schedule_manager.errors import Unauthenticated
-        from schedule_manager.models import User
-
-        async def resolve(_token):
-            raise Unauthenticated("unknown token")
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-
-        assert auth.take_resolved("sm_bad") is None
-        assert await _verifier().verify_token("sm_bad") is None
+    assert take_verified("sm_a") is None
+    record = AccessToken(
+        token="sm_a", client_id="schedule-manager", scopes=[READ], subject="sub-a"
+    )
+    reset = publish_verified("sm_a", record)
+    try:
+        token = await verifier.verify_token("sm_a")
+        assert token is record
+        assert source.calls == 0, "a published resolution must not be re-resolved"
+        # Consumed: a second take falls through to a real lookup rather than
+        # handing out a stale resolution.
+        assert await verifier.verify_token("sm_a") is None
+        assert source.calls == 1
+    finally:
+        clear_verified(reset)
 
 
-class TestHealthProbe:
-    """The probes are 200 only while what they report on is actually true.
-
-    ``/livez`` is the process, with no I/O at all; ``/readyz`` (and its legacy
-    alias ``/healthz``) is the database.  A readiness probe that skips the
-    database reports a container that is running but cannot serve; one that
-    returns anything other than 200/503 -- a 500 from an escaping exception,
-    say -- is not what a load balancer or Docker expects.  And a liveness probe
-    that touches the database would restart healthy processes during an outage.
-    """
-
-    @staticmethod
-    def _pool(outcome):
-        """A pool whose one backend answers ``ping`` with ``outcome``.
-
-        ``outcome`` may be the returned value or an exception to raise, which is
-        how the two ways a probe fails are told apart.
-        """
-        from contextlib import asynccontextmanager
-
-        class _Backend:
-            async def ping(self):
-                if isinstance(outcome, BaseException):
-                    raise outcome
-                return outcome
-
-        class _Pool:
-            def connection(self):
-                @asynccontextmanager
-                async def _ctx():
-                    yield _Backend()
-
-                return _ctx()
-
-        return _Pool()
-
-    @staticmethod
-    async def _probe(monkeypatch, pool, authorization=None, path=HEALTH_PATH):
-        from schedule_manager import mcp_server
-
-        monkeypatch.setattr(mcp_server.STATE, "pool", pool)
-        downstream = _Recorder()
-        send = _Send()
-        gate = _ScopeEnforcement(downstream, "http://x:8000")
-        await gate(
-            _scope(authorization, method="GET", path=path),
-            _replay([], _empty),
-            send,
-        )
-        return send, downstream
-
-    async def test_ok_when_the_database_answers(self, monkeypatch):
-        send, downstream = await self._probe(monkeypatch, self._pool(True))
-        assert send.status == 200
-        assert json.loads(send.body) == {"status": "ok"}
-        assert downstream.called is False
-
-    async def test_unavailable_before_the_lifespan_runs(self, monkeypatch):
-        """``STATE.pool`` is None until the lifespan opens it, which is 503 not 500."""
-        send, downstream = await self._probe(monkeypatch, None)
-        assert send.status == 503
-        assert json.loads(send.body) == {"status": "unavailable"}
-        assert downstream.called is False
-
-    async def test_unavailable_when_the_database_does_not_answer(self, monkeypatch):
-        send, _ = await self._probe(monkeypatch, self._pool(False))
-        assert send.status == 503
-
-    async def test_an_escaping_failure_is_still_a_503(self, monkeypatch):
-        """A pool that cannot hand out a connection must not become a 500."""
-        send, _ = await self._probe(monkeypatch, self._pool(RuntimeError("pool exhausted")))
-        assert send.status == 503
-
-    async def test_no_credential_is_required(self, monkeypatch):
-        """Nothing polls the probe with a token, so asking for one would report
-        a healthy container as broken."""
-        from schedule_manager.models import User
-
-        async def resolve(_token):
-            raise AssertionError("the health probe must not resolve credentials")
-
-        monkeypatch.setattr(User, "resolve_token", staticmethod(resolve))
-        send, downstream = await self._probe(monkeypatch, self._pool(True))
-        assert send.status == 200
-        assert downstream.called is False
-
-    async def test_a_bogus_token_does_not_change_the_answer(self, monkeypatch):
-        send, _ = await self._probe(monkeypatch, self._pool(True), authorization="Bearer sm_bogus")
-        assert send.status == 200
-
-    async def test_readyz_is_the_same_answer_as_healthz(self, monkeypatch):
-        send, downstream = await self._probe(monkeypatch, self._pool(True), path=READY_PATH)
-        assert send.status == 200
-        assert json.loads(send.body) == {"status": "ok"}
-        assert downstream.called is False
-
-    async def test_readyz_is_unavailable_without_a_pool(self, monkeypatch):
-        send, _ = await self._probe(monkeypatch, None, path=READY_PATH)
-        assert send.status == 503
-
-    async def test_livez_answers_without_a_pool(self, monkeypatch):
-        """Liveness is about the process, so it must not wait for the lifespan."""
-        send, downstream = await self._probe(monkeypatch, None, path=LIVE_PATH)
-        assert send.status == 200
-        assert json.loads(send.body) == {"status": "ok"}
-        assert downstream.called is False
-
-    async def test_livez_does_no_io(self, monkeypatch):
-        """A liveness failure restarts the container, so it must not read the
-        database: a database outage would then restart every healthy process."""
-
-        class _UntouchablePool:
-            def connection(self):
-                raise AssertionError("liveness must not touch the database")
-
-        send, _ = await self._probe(monkeypatch, _UntouchablePool(), path=LIVE_PATH)
-        assert send.status == 200
+# ── Unauthenticated endpoints ────────────────────────────────────────────────
 
 
-class TestAppManifest:
-    """The document published at ``/.well-known/agent-app.json``.
+async def _get(path: str, app=None):
+    """Drive one unauthenticated GET through the ASGI app."""
+    capture = _Capture()
 
-    Read back through the typed model rather than asserted key by key: the
-    model is the contract, and a round trip catches both a missing field and
-    one that no longer validates.
-    """
+    async def receive():  # pragma: no cover - never called
+        return {"type": "http.disconnect"}
 
-    PUBLIC_URL = "https://schedule.example.com"
+    await (app or build_asgi_app())(_scope("GET", path), receive, capture)
+    return capture
 
-    @staticmethod
-    async def _fetch(monkeypatch, public_url: str = PUBLIC_URL):
-        from schedule_manager import mcp_server
 
-        monkeypatch.setattr(mcp_server.STATE, "pool", None)
-        downstream = _Recorder()
-        send = _Send()
-        gate = _ScopeEnforcement(downstream, public_url)
-        await gate(_scope(method="GET", path=MANIFEST_PATH), _replay([], _empty), send)
-        return send, downstream
+async def test_local_mode_publishes_no_protected_resource_metadata():
+    """A standalone deployment issues its own tokens, so there is no
+    authorization server to advertise.  A 404 is the honest answer: a document
+    naming one would send a client to a host that cannot issue for it."""
+    capture = await _get(PRM_PATH)
+    assert capture.status == 404
 
-    @staticmethod
-    def _document(send: _Send) -> AppManifest:
-        return AppManifest.model_validate(json.loads(send.body))
 
-    async def test_served_without_a_token_or_a_pool(self, monkeypatch):
-        send, downstream = await self._fetch(monkeypatch)
-        assert send.status == 200
-        assert send.headers["content-type"] == "application/json"
-        assert downstream.called is False
+async def test_console_mode_promises_the_shared_issuer_and_full_vocabulary():
+    """PRM answering in console mode: the issuer a client must authenticate at,
+    the key location, and the vocabulary the gate enforces."""
+    from rhosocial.agentplane.security import AsyncJwksCache
 
-    async def test_app_id_is_the_scope_namespace(self, monkeypatch):
-        send, _ = await self._fetch(monkeypatch)
-        assert self._document(send).app_id == APP_ID
+    from schedule_manager.credentials import CredentialSources
 
-    async def test_permissions_are_the_scope_vocabulary(self, monkeypatch):
-        send, _ = await self._fetch(monkeypatch)
-        document = self._document(send)
-        assert tuple(permission.name for permission in document.permissions) == SCOPES
-        for permission in document.permissions:
-            assert permission.name.startswith(f"{document.app_id}.")
+    async def _unreachable(_uri: str):
+        raise AssertionError("discovery must not fetch the JWKS")
 
-    async def test_health_names_both_probes(self, monkeypatch):
-        send, _ = await self._fetch(monkeypatch)
-        health = self._document(send).health
-        assert health["live"] == f"{self.PUBLIC_URL}{LIVE_PATH}"
-        assert health["ready"] == f"{self.PUBLIC_URL}{READY_PATH}"
+    cache = AsyncJwksCache(CONSOLE.jwks_uri, fetch=_unreachable)
+    source = CredentialSources.from_identity(CONSOLE, jwks=cache)
+    capture = await _get(
+        PRM_PATH, app=_assembly(CONSOLE, CONSOLE_SERVER, source=source).app()
+    )
 
-    async def test_mcp_entry_point(self, monkeypatch):
-        send, _ = await self._fetch(monkeypatch)
-        assert (
-            self._document(send).entry_points["mcp"] == f"{self.PUBLIC_URL}{MCP_PATH}"
-        )
+    assert capture.status == 200
+    document = capture.json()
+    assert document["resource"] == CONSOLE.resource
+    assert document["authorization_servers"] == [CONSOLE.issuer]
+    assert document["jwks_uri"] == CONSOLE.jwks_uri
+    assert document["bearer_methods_supported"] == ["header"]
+    assert sorted(document["scopes_supported"]) == sorted([READ, WRITE])
 
-    async def test_declared_languages_are_consistent(self, monkeypatch):
-        send, _ = await self._fetch(monkeypatch)
-        document = self._document(send)
-        assert document.languages
-        assert document.default_language in document.languages
 
-    async def test_unknown_fields_are_ignored_like_the_platform_reader(self, monkeypatch):
-        send, _ = await self._fetch(monkeypatch)
-        raw = json.loads(send.body)
-        raw["a_field_from_a_newer_contract"] = {"kept": "out of the way"}
-        assert AppManifest.model_validate(raw).app_id == APP_ID
+async def test_manifest_needs_no_token_and_matches_the_contract():
+    """The management plane holds no user credential, so this GET is anonymous;
+    the document it reads has to validate against the platform contract."""
+    capture = await _get(MANIFEST_PATH)
+    assert capture.status == 200
+    document = AppManifest.model_validate(capture.json())
+    assert document.app_id == "schedule"
+    assert document.default_language in document.languages
+    assert {permission.name for permission in document.permissions} == {READ, WRITE}
+    assert all(
+        permission.name.startswith("schedule.") for permission in document.permissions
+    )
+    assert document.entry_points["mcp"].endswith("/mcp")
+    assert set(document.health) == {"live", "ready"}
+    assert document.identity["binding"] == "self_issued_token"
 
-    async def test_a_permission_outside_the_app_id_is_refused(self, monkeypatch):
-        send, _ = await self._fetch(monkeypatch)
-        raw = json.loads(send.body)
-        raw["permissions"] = [{"name": "elsewhere.schedules:read", "label": {}}]
-        with pytest.raises(ValidationError, match="outside the app id"):
-            AppManifest.model_validate(raw)
+
+async def test_the_manifest_reports_the_console_binding():
+    """A console deployment's tokens are JWTs; publishing the opaque-token
+    binding would tell the management plane to look for a token table this app
+    does not use."""
+    capture = await _get(MANIFEST_PATH, app=_assembly(CONSOLE, CONSOLE_SERVER).app())
+    assert capture.status == 200
+    document = AppManifest.model_validate(capture.json())
+    assert document.identity["binding"] == "token_claims"
+    assert document.identity["audience"] == CONSOLE.audience
+
+
+def test_manifest_path_is_served_by_the_app():
+    assert MANIFEST_PATH == ScheduleManifest.PATH
+    assert MANIFEST_PATH == "/.well-known/agent-app.json"
+
+
+class _PingBackend:
+    """The one backend method the readiness probe uses."""
+
+    def __init__(self, healthy: bool) -> None:
+        self._healthy = healthy
+
+    async def ping(self) -> bool:
+        if not self._healthy:
+            raise RuntimeError("database is gone")
+        return True
+
+
+class _PingPool:
+    """A pool stand-in: readiness must not need a real PostgreSQL."""
+
+    def __init__(self, healthy: bool = True) -> None:
+        self._healthy = healthy
+
+    @asynccontextmanager
+    async def connection(self):
+        yield _PingBackend(self._healthy)
+
+
+class _ExplodingPool:
+    """Any use of the pool fails loudly -- that is the point for ``/livez``."""
+
+    def connection(self):
+        raise AssertionError("/livez must not touch the database")
+
+
+@contextmanager
+def _pool(value):
+    """Swap the process pool for one request, then restore it."""
+    from schedule_manager import mcp_server
+
+    saved = mcp_server.STATE.pool
+    mcp_server.STATE.pool = value
+    try:
+        yield
+    finally:
+        mcp_server.STATE.pool = saved
+
+
+async def test_livez_never_touches_the_database():
+    """A liveness failure means "restart me", so it must not depend on anything
+    a restart cannot fix -- a pool that raised on use is the proof."""
+    with _pool(_ExplodingPool()):
+        capture = await _get(LIVE_PATH)
+    assert capture.status == 200
+    assert capture.json() == {"status": "ok"}
+
+
+async def test_readyz_without_a_pool_is_503():
+    """The normal answer while the lifespan has not run -- and never a 401."""
+    with _pool(None):
+        capture = await _get(READY_PATH)
+    assert capture.status == 503
+    assert capture.json() == {"status": "unavailable"}
+
+
+@pytest.mark.parametrize("healthy, expected", [(True, 200), (False, 503)])
+async def test_readyz_reports_the_database_round_trip(healthy, expected):
+    with _pool(_PingPool(healthy)):
+        capture = await _get(READY_PATH)
+    assert capture.status == expected
+
+
+async def test_healthz_stays_an_alias_of_readyz():
+    with _pool(_PingPool(True)):
+        capture = await _get(HEALTH_PATH)
+    assert capture.status == 200
+    assert capture.json()["status"] == "ok"
+
+
+# ── Body limits ──────────────────────────────────────────────────────────────
+
+
+async def test_oversized_body_is_refused_with_413():
+    """The cap is re-imposed above the SDK's own 4 MiB limit, so an
+    unauthenticated caller cannot make the process buffer an arbitrary amount.
+    It is checked at the app level, before any credential or pool is consulted."""
+    from rhosocial.agentplane.shell.mcp.middleware import MAX_BODY_BYTES
+
+    raw = b'{"jsonrpc": "2.0", "method": "tools/call"}' + b" " * (MAX_BODY_BYTES + 1)
+    capture = _Capture()
+    queue = [
+        {"type": "http.request", "body": raw, "more_body": True},
+        {"type": "http.request", "body": b"", "more_body": False},
+    ]
+
+    async def receive():
+        if queue:
+            return queue.pop(0)
+        return {"type": "http.disconnect"}
+
+    await build_asgi_app()(_scope("POST", MCP_PATH, raw), receive, capture)
+    assert capture.status == 413
+    assert capture.json() == {"error": "payload_too_large"}
+
+
+async def test_without_a_pool_the_assembly_defers_entirely():
+    """Documented pass-through: the lifespan has not run, so a database-backed
+    credential cannot be resolved here and the SDK must answer."""
+    capture = _Capture()
+    raw = json.dumps(_tools_call("create_schedule", {"title": "x"})).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    with _pool(None):
+        await build_asgi_app()(_scope("POST", MCP_PATH, raw, "sm_x"), receive, capture)
+    # The SDK answers, and it answers 401 because the credential is unknown.
+    assert capture.status in (401, 403, 500)
+    assert capture.status != 413

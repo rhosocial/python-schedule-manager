@@ -18,7 +18,8 @@ pytest tests/ -v --cov=schedule_manager
 | File | Needs a database | Covers |
 |---|---|---|
 | `test_offline.py` | no | identity context, generated SQL, DDL, validation, server config |
-| `test_scopes.py` | no | per-tool scope gate, exercised over ASGI directly |
+| `test_identity_modes.py` | no | identity-system switch, source selection, console PRM/manifest |
+| `test_scopes.py` | no | the composed app: 401, per-tool 403, discovery, probes, body cap |
 | `test_live.py` | yes | accounts, credentials, CRUD, queries, the isolation matrix |
 | `test_cli.py` | yes | real subprocess: envelope, exit codes, cross-user refusal |
 

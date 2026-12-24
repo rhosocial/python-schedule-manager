@@ -30,7 +30,8 @@ HTTP 请求
 用中心 OIDC 发行者（Keycloak）签发的短期 JWT，在本地按缓存的 JWKS 校验签名、`iss`、
 `aud`、`exp`，请求路径不读账号表、也不回源发行者。两种模式下 `user_id` 都是同一种
 不透明**文本**键——`agentplane` 是令牌的 `sub`，`local` 是本地生成的 UUID——所以
-不需要 `sub` → 本地行的投影表；显示名来自令牌自带的 claims（控制台目录快照）。
+不需要 `sub` → 本地行的投影表。`whoami` 报的是这个键：`local` 模式读本服务的
+`sm_users` 行拿 username，`agentplane` 模式没有本地目录行，username 为 `null`。
 
 三条强制点，覆盖全部读写路径：
 
@@ -114,9 +115,9 @@ schedule-manager user open --username alice --label laptop
 
 **scope 是封闭词表**：`schedule.schedules:read`、`schedule.schedules:write`。命名空间是
 `<app_id>.<resource>:<action>`，`app_id`（`schedule`）与 `/.well-known/agent-app.json`
-发布的清单一致。SDK 用
-`AuthSettings.required_scopes` 生成 PRM 的 `scopes_supported`，库里出现词表外的
-scope 会让两者漂移。无 scope 行的令牌 = 任何工具都不可用（fail-closed）。
+发布的清单一致。装配把同一份词表（`ServiceConfig`）同时用于**判定**与 PRM 的
+`scopes_supported`，所以"公布的"和"接受的"不会漂移。无 scope 行的令牌 = 任何工具
+都不可用（fail-closed）。
 
 ## 令牌设计
 
@@ -128,8 +129,10 @@ scope 会让两者漂移。无 scope 行的令牌 = 任何工具都不可用（f
 - **存哈希不存明文**。这是公共服务，库被读就等于全部凭据泄露。
 - **用 SHA-256 而非 bcrypt/argon2**：令牌是 256 位高熵随机串，不是低熵口令，
   没有抗暴力破解需求，无需故意拖慢。查找走唯一索引，连常量时间比较都不需要。
-- **不透明而非 JWT**：天然没有 `aud` 混淆（为别的服务签发的令牌调不了本服务），
-  代价是无法自包含身份，换来的是无需外部 IdP、吊销即时生效。
+- **不透明而非 JWT（仅 `local` 模式）**：本地签发的令牌天然没有 `aud` 混淆（为别的
+  服务签发的令牌调不了本服务），吊销即时生效。`agentplane` 模式反过来改用中心发行者
+  签发的短期 JWT：本地按缓存 JWKS 验签（只接受非对称算法，`aud` 逐字相等），请求路径
+  不读账号表、也不回源发行者；吊销由令牌的短有效期承担。
 
 ## MCP Server
 
@@ -142,10 +145,14 @@ schedule-manager-mcp
 监听 `SCHEDULE_BIND_HOST:SCHEDULE_BIND_PORT`，MCP 端点在 `/mcp`。
 
 **DNS rebinding 防护只在绑定地址是 loopback 时自动开启**
-（`mcpserver/server.py:1144-1150`）。部署到真实域名上必须显式设置
+（另见 agentplane 的 `transport_security` 参数）。部署到真实域名上必须显式设置
 `SCHEDULE_ALLOWED_HOSTS` / `SCHEDULE_ALLOWED_ORIGINS`，否则端点处于无保护状态。
 
 ### 认证与授权
+
+MCP 的 HTTP 面由 agentplane 的 `build_mcp_app` 装配：RFC 9728 受保护资源文档、
+按工具的 403（带 `scope=` challenge）与请求体上限都是那**一份**实现。本服务只
+在它外面加自己的匿名端点（清单、探针），不另写门禁。
 
 | 情况 | 响应 |
 |---|---|
@@ -271,8 +278,10 @@ liveness 失败意味着重启容器，所以它不碰数据库：数据库故�
 `app_id`（`schedule`，也就是所有 scope 的命名空间前缀）、版本、入口（MCP）、健康探针
 地址、权限目录与能力声明。文档不含任何机密，端点不碰数据库。
 
-`/.well-known/oauth-protected-resource`（OAuth 资源元数据）同样无需令牌，
-但它不碰数据库，不能当健康检查用。
+`/.well-known/oauth-protected-resource`（OAuth 资源元数据）由 agentplane 装配提供，
+无需令牌：`agentplane` 模式回答 200，列出中心发行者与 JWKS 地址；`local` 模式回答
+**404**——本服务自己签发令牌，没有可指路的授权服务器，发布一份指向不存在主机的文档
+只会让客户端白跑一次发现流程。
 
 ### 容器部署
 
@@ -417,12 +426,12 @@ src/schedule_manager/
 ├── db.py           # 共享 backend 装配（见下）
 ├── errors.py       # 三个领域异常
 ├── identity.py     # current_user_id()，身份唯一出口（文本键）
-├── auth.py         # 按工具的 scope 表 + 每请求一次的解析备忘
+├── auth.py         # 每个工具需要哪个 scope（MCP_TOOL_SCOPES）
 ├── credentials.py  # 按部署选定的凭证源（local 令牌表 | agentplane JWKS）
 ├── manifest.py     # /.well-known/agent-app.json 的类型化清单模型
 ├── models/         # base.py / user.py / token.py / schedule.py
 ├── schema/         # queries.py / migrations.py / _column.py
-├── mcp_server.py   # Streamable HTTP
+├── mcp_server.py   # agentplane 装配 + 工具
 ├── cli.py          # CLI 入口
 └── setup_db.py     # 建表
 

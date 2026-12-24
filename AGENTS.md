@@ -20,7 +20,7 @@ src/schedule_manager/
 ├── db.py           # shared backend wiring — see the note below
 ├── errors.py       # Unauthenticated / AccountClosed / UsernameTaken
 ├── identity.py     # current_user_id(): the only place identity is read (a text key)
-├── auth.py         # per-tool scope table + one-resolution-per-request memo
+├── auth.py         # which scope each MCP tool needs (MCP_TOOL_SCOPES)
 ├── credentials.py  # credential source of the selected identity system
 ├── models/         # ActiveRecord models
 │   ├── base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin
@@ -58,13 +58,23 @@ cross-user data leak.
    all — the schema is assembled in `schema/` — so this rule has nothing to route
    around.
 
-4. **Scopes are enforced per tool, not globally.** `AuthSettings.required_scopes`
-   is deliberately empty — the SDK's requirement is all-or-nothing, which would
-   lock a read-only token out of reads too. The check lives in
-   `_ScopeEnforcement` at the ASGI layer, because only there can a 403 be
-   produced; a `ServerMiddleware` would surface as a JSON-RPC error under a 200.
-   A token that cannot be resolved is passed through untouched so the SDK owns
-   every 401. The gate resolves the credential through the deployment's source
+4. **The MCP assembly is agentplane's `build_mcp_app`, and scopes are enforced
+   per tool.** `MCPServer(auth=auth_settings(issuer, resource),
+   token_verifier=<the one source>)` plus `build_mcp_app(server,
+   config=ServiceConfig(...), verifier=<the same source>,
+   resolve_projection=False, transport_security=...)`. The RFC 9728 document,
+   the per-tool 403 with its `scope=` challenge and the request-body cap all
+   come from that assembly — do not hand-write a second gate, and do not set
+   `AuthSettings.required_scopes` (the SDK's requirement is all-or-nothing,
+   which would lock a read-only token out of reads too). The tool map is
+   `auth.MCP_TOOL_SCOPES`; `whoami` is declared as needing `NO_SCOPE`, because
+   agentplane's policy refuses a tool name absent from the map. In `local` mode
+   the protected-resource endpoint answers **404**: there is no authorization
+   server to advertise, and a document naming one would send a client to a host
+   that cannot issue for it.
+
+   A credential that does not resolve is passed through untouched so the SDK
+   owns every 401. The gate resolves it through the deployment's source
    (`credentials.py`), which is what keeps `agentplane` mode off the account
    tables. The scope vocabulary is defined **once**, in `models/user.py`.
 
@@ -97,7 +107,9 @@ cross-user data leak.
    `sm_api_tokens.user_id` and `sm_schedules.user_id` are one `VARCHAR(64)`
    type in both modes: the token's `sub` under `agentplane`, a locally minted
    UUID under `local`. There is no projection table mapping one onto the other,
-   and display names come from the token's own claims.
+   and `whoami` reports the key rather than a directory name: a standalone
+   deployment reads its own `sm_users` row, while a console deployment keeps no
+   local row to read.
 
 9. **Every table is prefixed `sm_`.** The database may be shared with other
    services, and `users` / `schedules` are names another service will also want.

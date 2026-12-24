@@ -23,7 +23,7 @@ from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.activerecord.connection.pool import AsyncBackendPool
 
 from .config import configure_logging, get_identity_config, get_token
-from .credentials import ApiTokenCredentialSource, build_credential_source
+from .credentials import ApiTokenCredentialSource, CredentialSources
 from .db import close_pool, connection, create_pool
 from .errors import (
     AccountClosed,
@@ -179,7 +179,13 @@ async def _authenticate(token: str) -> bool:
     """
     identity = get_identity_config()
     if identity.is_agentplane:
-        principal = await build_credential_source().verify(token)
+        # The kernel raises for a credential it recognised and refused (wrong
+        # issuer, wrong audience, expired, bad signature) and returns ``None``
+        # for a string that is not a JWT at all.  Both are one answer here.
+        try:
+            principal = await CredentialSources.from_identity(identity).verify(token)
+        except Exception:  # noqa: BLE001 - a refusal is a 41, not a traceback
+            principal = None
         if principal is None:
             _err(
                 "UNAUTHENTICATED",
