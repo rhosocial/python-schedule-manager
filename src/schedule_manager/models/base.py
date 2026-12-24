@@ -49,6 +49,9 @@ class UserOwnedMixin(IDataPreparationBehavior):
     it is overwritten here before the statement is built, so the placeholder
     never reaches the database.  Applying it on UPDATE as well as INSERT means
     no code path can transfer a schedule to another user.
+
+    The value is :func:`~schedule_manager.identity.current_user_id` — an opaque
+    text key, identically shaped in both identity systems.
     """
 
     @classmethod

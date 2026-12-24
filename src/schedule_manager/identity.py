@@ -6,12 +6,19 @@ resolves, in order:
 1. ``get_access_token()`` — the SDK's request-scoped ContextVar, populated by
    ``AuthContextMiddleware`` on every remote HTTP request after
    ``TokenVerifier.verify_token`` has already validated the bearer token.
-2. ``_cli_user`` — a ContextVar the CLI sets once in ``_init()``, because the
-   CLI has no HTTP request and therefore no SDK authentication layer.
+2. ``_cli_principal`` — a ContextVar the CLI binds once in ``_authenticate()``,
+   because the CLI has no HTTP request and therefore no SDK authentication
+   layer.
 
-Both paths re-resolve on every operation; the ContextVar only carries the
-already-resolved integer for the duration of one call.  It is a per-invocation
-hand-off, not session state.
+Both paths carry an already-verified :class:`~rhosocial.agentplane.security.
+Principal` for the duration of one call.  It is a per-invocation hand-off, not
+session state.
+
+**The identity is a text key, and it is the row owner.**  In ``agentplane``
+mode it is the token's ``sub``; in ``local`` mode it is the UUID minted for the
+``sm_users`` row.  Both land in the same ``sm_schedules.user_id`` column, so
+there is no projection table mapping one onto the other — the key a token
+carries *is* the key the row is filed under.
 
 This module deliberately imports no model, so that ``models`` may depend on it
 without creating a cycle.
@@ -22,26 +29,35 @@ from __future__ import annotations
 from contextvars import ContextVar, Token
 
 from mcp.server.auth.middleware.auth_context import get_access_token
+from rhosocial.agentplane.security import Principal
 
 from .errors import Unauthenticated
 
-_cli_user: ContextVar[int | None] = ContextVar("schedule_cli_user", default=None)
+_cli_principal: ContextVar[Principal | None] = ContextVar(
+    "schedule_cli_principal", default=None
+)
 _cli_token: ContextVar[str | None] = ContextVar("schedule_cli_token", default=None)
 
 
-def set_cli_user(user_id: int, token: str) -> Token:
-    """Bind ``user_id`` and the presented ``token`` for the CLI process.
+def set_cli_principal(principal: Principal, token: str) -> tuple[Token, Token]:
+    """Bind the verified ``principal`` and the ``token`` it came from.
 
     The token is kept so that ``whoami`` can report the scopes actually granted
-    to it, rather than the full vocabulary.
+    to it rather than the full vocabulary.
     """
-    _cli_token.set(token)
-    return _cli_user.set(user_id)
+    return _cli_token.set(token), _cli_principal.set(principal)
 
 
-def reset_cli_user(token: Token) -> None:
-    """Undo a previous :func:`set_cli_user`."""
-    _cli_user.reset(token)
+def reset_cli_identity(tokens: tuple[Token, Token]) -> None:
+    """Undo a previous :func:`set_cli_principal`."""
+    token_reset, principal_reset = tokens
+    _cli_principal.reset(principal_reset)
+    _cli_token.reset(token_reset)
+
+
+def current_cli_principal() -> Principal | None:
+    """Return the principal this CLI process authenticated as, if any."""
+    return _cli_principal.get()
 
 
 def current_cli_token() -> str | None:
@@ -49,16 +65,20 @@ def current_cli_token() -> str | None:
     return _cli_token.get()
 
 
-def current_user_id() -> int:
-    """Return the current user id, or raise :class:`Unauthenticated`."""
+def current_user_id() -> str:
+    """Return the current owner key, or raise :class:`Unauthenticated`.
+
+    An opaque text string in both identity systems, because that is the column
+    type every user-scoped row shares.
+    """
     token = get_access_token()
-    if token is not None:
-        return int(token.subject)
-    user_id = _cli_user.get()
-    if user_id is None:
-        raise Unauthenticated(
-            "no verified identity in this context. Pass a token with "
-            "--token / SCHEDULE_TOKEN, or send 'Authorization: Bearer <token>' "
-            "on a remote MCP request."
-        )
-    return user_id
+    if token is not None and token.subject:
+        return str(token.subject)
+    principal = _cli_principal.get()
+    if principal is not None and principal.subject:
+        return principal.subject
+    raise Unauthenticated(
+        "no verified identity in this context. Pass a token with "
+        "--token / SCHEDULE_TOKEN, or send 'Authorization: Bearer <token>' "
+        "on a remote MCP request."
+    )

@@ -1,8 +1,9 @@
 """Runtime configuration, loaded from environment variables with .env fallback.
 
-Three groups:
+Four groups:
 
 * database connection — ``SCHEDULE_DB_*``
+* identity system — ``SCHEDULE_IDENTITY_*``, see :class:`IdentityConfig`
 * bearer token for local callers — ``SCHEDULE_TOKEN`` / ``SCHEDULE_TOKEN_FILE``
 * remote server — ``SCHEDULE_BIND_*``, ``SCHEDULE_PUBLIC_URL``
 """
@@ -240,3 +241,122 @@ def get_server_config() -> ServerConfig:
         allowed_hosts=_split_list(os.environ.get("SCHEDULE_ALLOWED_HOSTS", "")),
         allowed_origins=_split_list(os.environ.get("SCHEDULE_ALLOWED_ORIGINS", "")),
     )
+
+
+# ── Identity system ─────────────────────────────────────────────────────────
+
+#: The two identity systems a deployment can select.
+#:
+#: ``local``
+#:     This service's own accounts and opaque tokens (``sm_users`` /
+#:     ``sm_api_tokens``).  The owner key of a row is a UUID minted here.
+#: ``agentplane``
+#:     A central authorization server (Keycloak, through the agentplane
+#:     security kernel) issues short-lived JWTs; every service verifies them
+#:     locally against the issuer's cached JWKS.  The owner key of a row is the
+#:     token's ``sub``.  Nothing in ``sm_users`` /
+#:     ``sm_api_tokens`` is read on the request path.
+IDENTITY_LOCAL = "local"
+IDENTITY_AGENTPLANE = "agentplane"
+IDENTITY_SYSTEMS = (IDENTITY_LOCAL, IDENTITY_AGENTPLANE)
+
+#: Keycloak publishes its signing keys here, relative to the issuer.
+JWKS_PATH = "/protocol/openid-connect/certs"
+
+#: Default ``aud``.  The app id the manifest publishes, so a token minted for
+#: another application is refused rather than re-used here.
+DEFAULT_IDENTITY_AUDIENCE = "schedule"
+
+IDENTITY_ENV_VARS = (
+    "SCHEDULE_IDENTITY_SYSTEM",
+    "SCHEDULE_IDENTITY_OAUTH_ISSUER",
+    "SCHEDULE_IDENTITY_OAUTH_AUDIENCE",
+    "SCHEDULE_IDENTITY_OAUTH_JWKS_URI",
+    "SCHEDULE_IDENTITY_RESOURCE",
+    "SCHEDULE_PUBLIC_URL",
+)
+
+
+@dataclass(frozen=True)
+class IdentityConfig:
+    """Which identity system this deployment trusts, and its coordinates.
+
+    Chosen once, at deployment, and never from a request: a service that picked
+    its credential source per request would be a service whose token check
+    depends on what the caller said it was.
+
+    ``issuer`` and ``jwks_uri`` only mean anything in ``agentplane`` mode — a
+    self-issued token has no authorization server, and writing an issuer for it
+    would make the discovery document point at a host that does not exist.
+    ``resource`` is this service's RFC 8707 identifier either way: in
+    ``agentplane`` mode it is what the token's ``aud`` is checked against, in
+    ``local`` mode it is what a client is told it is talking to.
+
+    Validation lives here rather than in the assembly, because a missing issuer
+    is a configuration fault the process should refuse to start with, not a
+    first-request 401 that reads like a bad token.
+    """
+
+    system: str = IDENTITY_LOCAL
+    issuer: str = ""
+    audience: str = DEFAULT_IDENTITY_AUDIENCE
+    jwks_uri: str = ""
+    resource: str = "http://127.0.0.1:8000/mcp"
+
+    def __post_init__(self) -> None:
+        if self.system not in IDENTITY_SYSTEMS:
+            raise DatabaseError(
+                f"SCHEDULE_IDENTITY_SYSTEM={self.system!r} is not a registered "
+                f"identity system; choose one of: {', '.join(IDENTITY_SYSTEMS)}"
+            )
+        if not self.audience.strip():
+            object.__setattr__(self, "audience", DEFAULT_IDENTITY_AUDIENCE)
+        if not self.resource.strip() or urlsplit(self.resource).scheme not in {"http", "https"}:
+            raise DatabaseError(
+                f"SCHEDULE_IDENTITY_RESOURCE={self.resource!r} is not an absolute "
+                "http(s) URL"
+            )
+        if self.system == IDENTITY_AGENTPLANE:
+            if not self.issuer.strip():
+                raise DatabaseError(
+                    "SCHEDULE_IDENTITY_OAUTH_ISSUER is required when "
+                    "SCHEDULE_IDENTITY_SYSTEM=agentplane"
+                )
+            if urlsplit(self.issuer).scheme not in {"http", "https"}:
+                raise DatabaseError(
+                    f"SCHEDULE_IDENTITY_OAUTH_ISSUER={self.issuer!r} is not an "
+                    "absolute http(s) URL"
+                )
+            if not self.jwks_uri:
+                object.__setattr__(
+                    self,
+                    "jwks_uri",
+                    self.issuer.rstrip("/") + JWKS_PATH,
+                )
+
+    @property
+    def is_agentplane(self) -> bool:
+        """Whether a central authorization server signs this deployment's tokens."""
+        return self.system == IDENTITY_AGENTPLANE
+
+
+def get_identity_config() -> IdentityConfig:
+    """Read the identity selection, with the canonical environment names.
+
+    ``SCHEDULE_IDENTITY_OAUTH_AUDIENCE`` defaults to the app id and
+    ``SCHEDULE_IDENTITY_OAUTH_JWKS_URI`` to the issuer's Keycloak path, so a
+    deployment normally sets the system and the issuer and nothing else.
+    """
+    _ensure_env_loaded()
+    server = get_server_config()
+    return IdentityConfig(
+        system=(os.environ.get("SCHEDULE_IDENTITY_SYSTEM") or IDENTITY_LOCAL).strip(),
+        issuer=(os.environ.get("SCHEDULE_IDENTITY_OAUTH_ISSUER") or "").strip(),
+        audience=(os.environ.get("SCHEDULE_IDENTITY_OAUTH_AUDIENCE") or "").strip(),
+        jwks_uri=(os.environ.get("SCHEDULE_IDENTITY_OAUTH_JWKS_URI") or "").strip(),
+        resource=(
+            (os.environ.get("SCHEDULE_IDENTITY_RESOURCE") or "").strip()
+            or server.mcp_path
+        ),
+    )
+

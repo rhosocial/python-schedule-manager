@@ -61,10 +61,20 @@ TOKENS_TABLE = ApiToken.table_name()
 SCOPES_TABLE = ApiTokenScope.table_name()
 SCHEDULES_TABLE = Schedule.table_name()
 
+#: Width of every owner-key column (``sm_users.id``, ``sm_api_tokens.user_id``,
+#: ``sm_schedules.user_id``).  One constant, because the three must agree or a
+#: foreign key would compare values the other column cannot hold.  64 leaves
+#: room for a UUID (36) and for an issuer that names its subjects more
+#: verbosely than Keycloak does.
+OWNER_KEY_LENGTH = 64
+
 
 def create_users_table(dialect: "SQLDialectBase") -> CreateTableStatement:
     """``CREATE TABLE IF NOT EXISTS sm_users``.
 
+    ``id`` is ``VARCHAR(64)``, not a serial: the same text key is what every
+    user-scoped column holds, so a Keycloak ``sub`` (36 characters) and a
+    locally minted UUID share one column type across both identity systems.
     ``username`` is ``UNIQUE`` because a token resolves to an account through
     it, and two accounts sharing a handle would make ``resolve_token``
     ambiguous.  The constraint is emitted anonymously: PostgreSQL names it from
@@ -76,7 +86,8 @@ def create_users_table(dialect: "SQLDialectBase") -> CreateTableStatement:
         table=ColumnClauses.table(USERS_TABLE, dialect),
         columns=[
             ColumnClauses.definition(
-                dialect, "id", PostgresSerialType(dialect), primary_key=True
+                dialect, "id", VarCharType(dialect, length=OWNER_KEY_LENGTH),
+                primary_key=True, not_null=True,
             ),
             ColumnClauses.definition(
                 dialect, "username", VarCharType(dialect, length=64),
@@ -100,8 +111,9 @@ def create_users_table(dialect: "SQLDialectBase") -> CreateTableStatement:
 def create_tokens_table(dialect: "SQLDialectBase") -> CreateTableStatement:
     """``CREATE TABLE IF NOT EXISTS sm_api_tokens``.
 
-    ``user_id`` is ``RESTRICT``: the token is a credential with its own life,
-    and deleting a user must not silently destroy it.
+    ``user_id`` is the same text owner key as every other user-scoped column,
+    and ``RESTRICT``: the token is a credential with its own life, and deleting
+    a user must not silently destroy it.
     """
     return CreateTableStatement(
         dialect=dialect,
@@ -111,7 +123,7 @@ def create_tokens_table(dialect: "SQLDialectBase") -> CreateTableStatement:
                 dialect, "id", PostgresSerialType(dialect), primary_key=True
             ),
             ColumnClauses.definition(
-                dialect, "user_id", IntegerType(dialect),
+                dialect, "user_id", VarCharType(dialect, length=OWNER_KEY_LENGTH),
                 not_null=True,
                 references=(USERS_TABLE, "id"),
                 on_delete=ReferentialAction.RESTRICT,
@@ -174,9 +186,12 @@ def create_token_scopes_table(dialect: "SQLDialectBase") -> CreateTableStatement
 def create_schedules_table(dialect: "SQLDialectBase") -> CreateTableStatement:
     """``CREATE TABLE IF NOT EXISTS sm_schedules``.
 
-    ``user_id`` is ``RESTRICT`` for the same reason as the token owner: a
-    deactivated account keeps its history, and its rows simply stop being
-    reachable once it can no longer authenticate.
+    ``user_id`` is the opaque text owner key (a token ``sub`` or a local UUID)
+    and deliberately carries **no** foreign key to ``sm_users``.  Under a central
+    authorization server the owner is an identity this service keeps no row
+    for, so a reference would refuse every write; under the local system the
+    key is still an account's ``id``, and attribution survives because
+    ``close_account`` deactivates rather than deletes.
     """
     return CreateTableStatement(
         dialect=dialect,
@@ -187,10 +202,8 @@ def create_schedules_table(dialect: "SQLDialectBase") -> CreateTableStatement:
                 PostgresSerialType(dialect), primary_key=True,
             ),
             ColumnClauses.definition(
-                dialect, "user_id", IntegerType(dialect),
+                dialect, "user_id", VarCharType(dialect, length=OWNER_KEY_LENGTH),
                 not_null=True,
-                references=(USERS_TABLE, "id"),
-                on_delete=ReferentialAction.RESTRICT,
             ),
             ColumnClauses.definition(
                 dialect, "title", VarCharType(dialect, length=200), not_null=True

@@ -38,12 +38,12 @@ class TestIdentityContext:
             current_user_id()
 
     def test_returns_bound_cli_user(self, as_user):
-        with as_user(42):
-            assert current_user_id() == 42
+        with as_user("42"):
+            assert current_user_id() == "42"
 
     def test_context_is_scoped(self, as_user):
-        with as_user(1):
-            assert current_user_id() == 1
+        with as_user("1"):
+            assert current_user_id() == "1"
         with pytest.raises(Unauthenticated):
             current_user_id()
 
@@ -64,30 +64,30 @@ class TestIdentityContext:
 
 class TestGeneratedSQL:
     def test_query_carries_user_filter(self, offline_backend, as_user):
-        with as_user(7):
+        with as_user("7"):
             sql = Schedule.query().to_sql()[0]
         assert '"user_id" = %s' in sql
         assert '"sm_schedules"' in sql
 
     def test_unscoped_drops_user_filter(self, offline_backend, as_user):
-        with as_user(7):
+        with as_user("7"):
             sql = Schedule.unscoped().to_sql()[0]
         assert "user_id" not in sql
 
     def test_user_table_has_no_user_filter(self, offline_backend, as_user):
-        with as_user(7):
+        with as_user("7"):
             sql = User.query().to_sql()[0]
         assert "user_id" not in sql
         assert '"sm_users"' in sql
 
     def test_soft_delete_filter_survives_scoping(self, offline_backend, as_user):
-        with as_user(7):
+        with as_user("7"):
             sql = Schedule.query().to_sql()[0]
         assert "deleted_at" in sql
 
     def test_every_terminal_path_shares_the_filter(self, offline_backend, as_user):
         """The filter is attached at construction, so all paths inherit it."""
-        with as_user(11):
+        with as_user("11"):
             for terminal in ("all", "one", "count", "exists", "aggregate"):
                 assert callable(getattr(Schedule.query(), terminal))
             sql = Schedule.query().limit(5).offset(10).to_sql()[0]
@@ -97,7 +97,7 @@ class TestGeneratedSQL:
 
     def test_filter_present_on_fresh_queries(self, offline_backend, as_user):
         """Two queries built in the same context must both be filtered."""
-        with as_user(3):
+        with as_user("3"):
             first = Schedule.query().to_sql()[0]
             second = Schedule.query().to_sql()[0]
         assert '"user_id" = %s' in first
@@ -113,23 +113,23 @@ class TestGeneratedSQL:
 
 class TestOwnershipOnInsert:
     def test_user_id_is_forced(self, as_user):
-        with as_user(5):
+        with as_user("5"):
             data = Schedule(title="t").prepare_save_data(
-                {"title": "t", "user_id": 999}, is_new=True
+                {"title": "t", "user_id": "999"}, is_new=True
             )
-        assert data["user_id"] == 5
+        assert data["user_id"] == "5"
 
     def test_update_also_forces_user_id(self, as_user):
         """Ownership cannot be transferred by passing a different user_id."""
-        with as_user(5):
+        with as_user("5"):
             data = Schedule(title="t").prepare_save_data(
-                {"title": "t2", "user_id": 999}, is_new=False
+                {"title": "t2", "user_id": "999"}, is_new=False
             )
-        assert data["user_id"] == 5
+        assert data["user_id"] == "5"
 
     def test_constructs_without_user_id(self):
         """Tools build Schedule(title=...) and let the mixin supply the owner."""
-        assert Schedule(title="no owner").user_id == 0
+        assert Schedule(title="no owner").user_id == ""
 
 
 # ── Tokens and scopes ────────────────────────────────────────────────────────
@@ -200,10 +200,16 @@ class TestDDL:
         for sql in self._sql(offline_backend):
             assert "IF NOT EXISTS" in sql
 
-    def test_schedules_user_id_is_restricted(self, offline_backend):
+    def test_schedules_owner_is_an_opaque_key(self, offline_backend):
+        """The schedule owner is a text key, not a ``sm_users`` row reference.
+
+        ``agentplane`` mode files rows under a token ``sub`` for which this
+        service keeps no local account; a foreign key would refuse the write
+        rather than record the owner it was given.
+        """
         sql = [s for s in self._sql(offline_backend) if '"sm_schedules"' in s][0]
-        assert 'REFERENCES "sm_users"("id") ON DELETE RESTRICT' in sql
-        assert '"user_id" INTEGER NOT NULL' in sql
+        assert '"user_id" VARCHAR(64) NOT NULL' in sql
+        assert "REFERENCES" not in sql
 
     def test_token_scopes_cascade_but_token_user_restricts(self, offline_backend):
         sql = " ".join(self._sql(offline_backend))
@@ -264,11 +270,11 @@ class TestDDL:
 class TestScheduleValidation:
     def test_empty_title_rejected(self):
         with pytest.raises(ValidationError, match="title must not be empty"):
-            Schedule(title="", user_id=1)
+            Schedule(title="", user_id="1")
 
     def test_whitespace_title_rejected(self):
         with pytest.raises(ValidationError, match="title must not be empty"):
-            Schedule(title="   ", user_id=1)
+            Schedule(title="   ", user_id="1")
 
     def test_invalid_status_rejected(self):
         with pytest.raises(ValidationError, match="status must be one of"):
@@ -292,7 +298,7 @@ class TestScheduleValidation:
         with pytest.raises(ValidationError, match="start_time must be before due_time"):
             Schedule(
                 title="Test",
-                user_id=1,
+                user_id="1",
                 start_time=datetime(2026, 12, 31, tzinfo=tzutc()),
                 due_time=datetime(2026, 1, 1, tzinfo=tzutc()),
             )
@@ -301,7 +307,7 @@ class TestScheduleValidation:
         assert Schedule(title="  Hello  ").title == "Hello"
 
     def test_defaults(self):
-        s = Schedule(title="Test", user_id=1)
+        s = Schedule(title="Test", user_id="1")
         assert s.status == "pending"
         assert s.priority == 3
         assert s.tags == []

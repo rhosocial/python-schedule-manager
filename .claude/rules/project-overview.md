@@ -7,23 +7,35 @@ A schedule/task management system that exposes its functionality through:
    `mcp` Python SDK, authenticated with a bearer token
 2. **CLI commands** — same token, presented with `--token` / `SCHEDULE_TOKEN`
 
-Both surfaces share one credential check (`User.resolve_token`) and one scoping
-mechanism (`UserScopedQuery`), so a token behaves identically on either.
+Both surfaces share one credential source and one scoping mechanism
+(`UserScopedQuery`), so a token behaves identically on either.
 
 ## Identity
 
-Every operation resolves a token to exactly one user before touching data:
+Every operation resolves a token to exactly one identity before touching data:
 
 | Transport | Token arrives as |
 |---|---|
 | Streamable HTTP | `Authorization: Bearer <token>` header |
 | CLI | `--token`, `SCHEDULE_TOKEN`, or `SCHEDULE_TOKEN_FILE` |
 
+The identity system is chosen once, at deployment
+(`SCHEDULE_IDENTITY_SYSTEM`), and never per request:
+
+- **`local`** — this service's own opaque random tokens, stored as SHA-256
+  digests, revoked rather than deleted. Accounts live in `sm_users`.
+- **`agentplane`** — a central OIDC issuer's JWTs, verified locally against a
+  cached JWKS (signature, issuer, audience, expiry; no request-path round trip
+  to the issuer). `sm_users` / `sm_api_tokens` are not read at all, and the
+  `user` / `token` management commands are refused.
+
 The SDK's `AuthContextMiddleware` validates the header and publishes the result
-on a request-scoped ContextVar; the CLI binds the same value explicitly. Both
-are read by `identity.current_user_id()`, which is the only place identity is
-obtained. Tokens are opaque random strings stored as SHA-256 digests; they are
-revoked, never deleted.
+on a request-scoped ContextVar; the CLI binds the same principal explicitly.
+Both are read by `identity.current_user_id()`, which is the only place identity
+is obtained. It returns an opaque **text** key: the token's `sub` under
+`agentplane`, the `sm_users.id` UUID under `local`. Every user-scoped column
+(`sm_schedules.user_id`, `sm_api_tokens.user_id`) is that same `VARCHAR(64)`
+type, so there is no projection table between the two systems.
 
 ## Core Concepts
 

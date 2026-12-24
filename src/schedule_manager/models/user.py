@@ -14,6 +14,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import AsyncIterator, ClassVar, Iterable, Optional, Sequence
+from uuid import uuid4
 
 from dateutil.tz import tzutc
 from rhosocial.activerecord.backend.errors import IntegrityError
@@ -133,7 +134,7 @@ class UserAccountMixin:
             raise UsernameTaken("username must not be empty")
         granted = validate_scopes(scopes)
         async with transaction():
-            user = cls(username=handle)
+            user = cls(id=cls.new_id(), username=handle)
             try:
                 await user.save()
             except Exception as exc:  # noqa: BLE001 - narrowed below
@@ -148,10 +149,11 @@ class UserAccountMixin:
     async def close_account(self) -> None:
         """Deactivate the account and revoke every token it owns.
 
-        The ``sm_users`` row is kept: ``sm_schedules.user_id`` is ``ON DELETE
-        RESTRICT`` and historical attribution has to stay resolvable.  The
-        account's schedules are left untouched — they simply stop being
-        reachable, because a deactivated user cannot authenticate.
+        The ``sm_users`` row is kept: historical attribution has to stay
+        resolvable even though ``sm_schedules.user_id`` carries no foreign key
+        (a console ``sub`` has no row here at all).  The account's schedules are
+        left untouched — they simply stop being reachable, because a
+        deactivated user cannot authenticate.
         """
         async with transaction():
             await ApiToken.query().where(
@@ -262,7 +264,15 @@ class UserAccountMixin:
 
 
 class User(UserAccountMixin, DefaultTimestampMixin, AsyncActiveRecord):
-    """Account holder.  Readable across users by design — see the module docstring."""
+    """Account holder.  Readable across users by design — see the module docstring.
+
+    ``id`` is an opaque **text** key, not a serial integer: the same
+    ``sm_schedules.user_id`` column holds a Keycloak ``sub`` in ``agentplane``
+    mode and this key in ``local`` mode, so the two systems share one column
+    type and no projection table is needed.  In ``local`` mode the key is a
+    UUID minted by :meth:`new_id`, which keeps it opaque and collision-free
+    without making it look like an identity a another system issued.
+    """
 
     __primary_key__ = "id"
 
@@ -273,6 +283,17 @@ class User(UserAccountMixin, DefaultTimestampMixin, AsyncActiveRecord):
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
-    id: Optional[int] = None
+    id: Optional[str] = None
     username: str
     is_active: bool = True
+
+    @classmethod
+    def new_id(cls) -> str:
+        """A fresh owner key for the ``local`` identity system.
+
+        Application-assigned rather than database-generated: the row owner has
+        to be known before the INSERT so a token issued in the same transaction
+        can name it.
+        """
+        return str(uuid4())
+

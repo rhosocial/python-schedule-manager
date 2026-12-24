@@ -22,7 +22,8 @@ from pydantic import ValidationError
 from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.activerecord.connection.pool import AsyncBackendPool
 
-from .config import configure_logging, get_token
+from .config import configure_logging, get_identity_config, get_token
+from .credentials import ApiTokenCredentialSource, build_credential_source
 from .db import close_pool, connection, create_pool
 from .errors import (
     AccountClosed,
@@ -30,7 +31,12 @@ from .errors import (
     Unauthenticated,
     UsernameTaken,
 )
-from .identity import current_cli_token, current_user_id, set_cli_user
+from .identity import (
+    current_cli_principal,
+    current_cli_token,
+    current_user_id,
+    set_cli_principal,
+)
 from .models import SCOPES, ApiToken, Schedule, User
 
 # ── Exit codes ───────────────────────────────────────────────────────────────
@@ -163,28 +169,74 @@ async def _init(args: argparse.Namespace) -> AsyncBackendPool | None:
 async def _authenticate(token: str) -> bool:
     """Bind the CLI identity, inside a connection scope.
 
-    A query like any other.  The caller has already opened one, so the models
-    resolve to that connection and this adds no connection of its own.
+    A query like any other under the ``local`` identity system.  The caller has
+    already opened one, so the models resolve to that connection and this adds
+    no connection of its own.
+
+    Under ``agentplane`` the check is the deployment's JWT verifier — the same
+    object the server uses, so one credential is judged by exactly one
+    implementation — and no ``sm_users`` / ``sm_api_tokens`` row is read at all.
     """
+    identity = get_identity_config()
+    if identity.is_agentplane:
+        principal = await build_credential_source().verify(token)
+        if principal is None:
+            _err(
+                "UNAUTHENTICATED",
+                "the bearer token was refused by the identity system (unknown "
+                "issuer, wrong audience, expired, or bad signature)",
+                EXIT_UNAUTHENTICATED,
+            )
+            return False
+        set_cli_principal(principal, token)
+        return True
     try:
-        user = await User.authenticate(token)
+        # Resolved here rather than through the credential source so the two
+        # causes stay apart: `resolve_token` raises for an unknown token and
+        # for a deactivated account, and those are different exit codes.
+        record = await User.resolve_token(token)
     except Unauthenticated as e:
         _err("UNAUTHENTICATED", str(e), EXIT_UNAUTHENTICATED)
         return False
     except AccountClosed as e:
         _err("FORBIDDEN", str(e), EXIT_FORBIDDEN)
         return False
-    set_cli_user(user.id, token)
+    set_cli_principal(ApiTokenCredentialSource.principal(record), token)
     return True
 
 
 # ── Commands ─────────────────────────────────────────────────────────────────
 
 async def _cmd_whoami(args: argparse.Namespace) -> None:
+    identity = get_identity_config()
+    principal = current_cli_principal()
+    if identity.is_agentplane:
+        # No local account to read: the subject is the owner key, and the
+        # display name is whatever the console directory put in the token.
+        claims = principal.claims if principal else {}
+        username = next(
+            (
+                str(claims[name])
+                for name in ("name", "preferred_username", "email")
+                if claims.get(name)
+            ),
+            current_user_id(),
+        )
+        data = {
+            "user_id": current_user_id(),
+            "username": username,
+            "is_active": True,
+            "scopes": sorted(principal.scopes) if principal else [],
+            "available_scopes": list(SCOPES),
+        }
+        _emit(data)
+        return
     user = await User.find_one(current_user_id())
-    token = current_cli_token()
     granted: list[str] = []
-    if token:
+    token = current_cli_token()
+    if principal is not None:
+        granted = sorted(principal.scopes)
+    elif token:
         record = await User.resolve_token(token)
         granted = list(record.scope_list or ())
     data = {
@@ -431,11 +483,13 @@ def _describe() -> None:
         "description": "Schedule management CLI for LLM tool calling",
         "output_format": "JSON envelope: {\"status\": \"ok\"|\"error\", \"data\": ..., \"error\": ...}",
         "authentication": {
+            "identity_system": get_identity_config().system,
             "how": "Business commands require a bearer token via --token, SCHEDULE_TOKEN, or "
                    "SCHEDULE_TOKEN_FILE. Remote MCP clients send the same token in the "
                    "Authorization header. Management commands ('user', 'token') are exempt: they "
                    "provision and revoke credentials, and are authorised by local access to the "
-                   "database rather than by a token.",
+                   "database rather than by a token. They exist only under "
+                   "SCHEDULE_IDENTITY_SYSTEM=local.",
             "scope": "Tokens resolve to exactly one user. Every command sees only that user's schedules; "
                      "another user's id reads as NOT_FOUND rather than FORBIDDEN, so ids cannot be probed.",
             "whoami": "Run 'whoami' to see the current user.",
@@ -555,17 +609,27 @@ def _describe() -> None:
             },
             "user close": {
                 "description": "Management: deactivate an account and revoke all of its tokens. Schedules are kept but become unreachable.",
-                "params": {"id": {"type": "integer", "required": True}},
-                "examples": ["schedule-manager user close --id 1"],
+                "params": {
+                    "id": {
+                        "type": "string",
+                        "required": True,
+                        "description": "User id (opaque text key)",
+                    },
+                },
+                "examples": ["schedule-manager user close --id 0f0e5b1e"],
             },
             "token issue": {
                 "description": "Management: mint an extra token for a user",
                 "params": {
-                    "id": {"type": "integer", "required": True},
+                    "id": {
+                        "type": "string",
+                        "required": True,
+                        "description": "User id (opaque text key)",
+                    },
                     "scope": {"type": "string", "required": False},
                     "label": {"type": "string", "required": False},
                 },
-                "examples": ["schedule-manager token issue --id 1 --label laptop"],
+                "examples": ["schedule-manager token issue --id 0f0e5b1e --label laptop"],
             },
             "token revoke": {
                 "description": "Management: revoke a token by id",
@@ -574,8 +638,14 @@ def _describe() -> None:
             },
             "token list": {
                 "description": "Management: list tokens. Shows only the first 8 hex characters of each digest, never a token.",
-                "params": {"id": {"type": "integer", "required": False, "description": "Restrict to one user"}},
-                "examples": ["schedule-manager token list --id 1"],
+                "params": {
+                    "id": {
+                        "type": "string",
+                        "required": False,
+                        "description": "Restrict to one user",
+                    },
+                },
+                "examples": ["schedule-manager token list --id 0f0e5b1e"],
             },
         },
     }
@@ -673,14 +743,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_uopen.set_defaults(func=_cmd_user_open)
 
     p_uclose = user_sub.add_parser("close", help="Deactivate an account and revoke its tokens")
-    p_uclose.add_argument("--id", type=int, required=True)
+    p_uclose.add_argument("--id", type=str, required=True, help="User id (opaque text key)")
     p_uclose.set_defaults(func=_cmd_user_close)
 
     p_token = sub.add_parser("token", help="Management: token lifecycle")
     token_sub = p_token.add_subparsers(dest="token_command")
 
     p_tissue = token_sub.add_parser("issue", help="Mint an extra token")
-    p_tissue.add_argument("--id", type=int, required=True, help="User ID")
+    p_tissue.add_argument("--id", type=str, required=True, help="User id (opaque text key)")
     p_tissue.add_argument("--scope", help=f"Comma-separated; one of {', '.join(SCOPES)}")
     p_tissue.add_argument("--label")
     p_tissue.set_defaults(func=_cmd_token_issue)
@@ -690,7 +760,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_trevoke.set_defaults(func=_cmd_token_revoke)
 
     p_tlist = token_sub.add_parser("list", help="List tokens (digests only)")
-    p_tlist.add_argument("--id", type=int, help="Restrict to one user")
+    p_tlist.add_argument("--id", type=str, help="Restrict to one user")
     p_tlist.set_defaults(func=_cmd_token_list)
 
     return parser
@@ -710,6 +780,18 @@ async def _run(args: argparse.Namespace) -> None:
                 EXIT_ARGS,
             )
     _ARGS.__dict__.update(vars(args))
+    if args.command in MANAGEMENT_COMMANDS and get_identity_config().is_agentplane:
+        # These commands provision and revoke credentials in *this* service's
+        # own token table, which only exists under the standalone identity
+        # system. Refusing here rather than failing later keeps the message
+        # about the deployment instead of about a missing table.
+        _err(
+            "IDENTITY_MODE",
+            "'user' and 'token' manage this service's own accounts, which exist "
+            "only under SCHEDULE_IDENTITY_SYSTEM=local. Accounts and tokens "
+            "come from the central identity system when it is 'agentplane'.",
+            EXIT_GENERAL,
+        )
     pool = await _init(args)
     if pool is None:
         return

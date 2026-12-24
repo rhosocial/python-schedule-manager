@@ -19,14 +19,14 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.auth.settings import AuthSettings
 from mcp.server.context import ServerMiddleware
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from rhosocial.agentplane.shell.mcp import auth_settings
 
 from .auth import (
     TOOL_SCOPES,
@@ -34,10 +34,14 @@ from .auth import (
     parse_bearer,
     publish_resolved,
 )
-from .config import configure_logging, get_server_config
-from .credentials import SdkTokenVerifier
+from .config import (
+    IdentityConfig,
+    configure_logging,
+    get_identity_config,
+    get_server_config,
+)
+from .credentials import SdkTokenVerifier, build_credential_source
 from .db import close_pool, connection, create_pool
-from .errors import ScheduleManagerError
 from .identity import current_user_id
 from .manifest import ScheduleManifest
 from .models import SCOPES, Schedule, User
@@ -86,6 +90,27 @@ class _ProcessState:
 
 
 STATE = _ProcessState()
+
+
+class _Assembly:
+    """Holds the identity selection the process assembled its verifier from.
+
+    Both ``build_server`` (which the SDK binds to) and ``build_asgi_app`` (which
+    the scope gate binds to) need the *same* credential source: two sources for
+    one issuer would be two JWKS caches, fetching the same document twice and
+    able to disagree about a rotated key.  Naming the holder also makes
+    "``whoami`` reads the mode from here" explicit instead of re-reading the
+    environment mid-request.
+    """
+
+    __slots__ = ("identity", "source")
+
+    def __init__(self) -> None:
+        self.identity: IdentityConfig | None = None
+        self.source: Any = None
+
+
+ASSEMBLY = _Assembly()
 
 
 def worker_count() -> int:
@@ -151,20 +176,42 @@ class _ScopeEnforcement:
     answered with 403/401 rather than 421.  Nothing is disclosed that the caller
     did not already hold — they presented the token themselves.
 
-    A token that does not resolve is passed through untouched, leaving the 401 to
-    the SDK so the two paths cannot drift.
+    **The credential check is the deployment's source, not a table.**  The
+    wrapper takes the same :class:`~schedule_manager.credentials.SdkTokenVerifier`
+    the SDK is given, so ``agentplane`` mode verifies a JWT against the issuer's
+    JWKS here without reading ``sm_users`` / ``sm_api_tokens``, while ``local``
+    mode resolves its own token exactly as before.  A token that does not
+    resolve is passed through untouched, leaving the 401 to the SDK so the two
+    paths cannot drift.
 
     The same wrapper answers the unauthenticated GETs that have to exist
     outside the SDK's own paths: the OAuth protected-resource metadata
-    (:data:`PRM_PATH`), the application manifest (:data:`MANIFEST_PATH`), and
-    the health probes (:data:`LIVE_PATH`, :data:`READY_PATH`, and the legacy
-    :data:`HEALTH_PATH`).
+    (:data:`PRM_PATH`, built from the identity configuration), the application
+    manifest (:data:`MANIFEST_PATH`), and the health probes
+    (:data:`LIVE_PATH`, :data:`READY_PATH`, and the legacy :data:`HEALTH_PATH`).
     """
 
-    def __init__(self, app, resource_url: str) -> None:
+    def __init__(
+        self,
+        app,
+        resource_url: str,
+        *,
+        verifier: SdkTokenVerifier | None = None,
+        identity: IdentityConfig | None = None,
+    ) -> None:
         self.app = app
         self.resource_url = resource_url.rstrip("/")
-        self._manifest = ScheduleManifest.build(self.resource_url)
+        # The manifest's identity block has to describe how a token is bound,
+        # and only the identity configuration knows that.
+        self._identity = identity or IdentityConfig(resource=self.resource_url)
+        self._manifest = ScheduleManifest.build(
+            self.resource_url, identity=self._identity
+        )
+        # The gate enforces scopes with the same verifier the SDK will ask
+        # about the same token, so the two can never disagree about who the
+        # caller is.  The default is the local source, which is what a bare
+        # ``_ScopeEnforcement(app, url)`` (a test) means.
+        self._verifier = verifier or SdkTokenVerifier()
 
     async def __call__(self, scope, receive, send) -> None:
         if scope.get("type") != "http":
@@ -191,7 +238,7 @@ class _ScopeEnforcement:
         # The pool is created in the lifespan, which runs after this wrapper is
         # built, so it is read per request rather than captured.
         pool = STATE.pool
-        if scope.get("method") != "POST" or path != MCP_PATH or pool is None:
+        if scope.get("method") != "POST" or path != MCP_PATH:
             await self.app(scope, receive, send)
             return
 
@@ -213,39 +260,39 @@ class _ScopeEnforcement:
         # one up instead of borrowing a second.  That second borrow was costing a
         # full ``SELECT 1`` liveness probe — a whole extra round trip on a
         # remote database — for a connection the request was going to take anyway.
+        # A source that needs no database (a JWKS verification) opens no scope at
+        # all: there is nothing to borrow a connection for.
         async with AsyncExitStack() as stack:
             if required := self._required_scope(payload):
-                header = _header(scope, "authorization")
-                token = parse_bearer(header)
+                token = parse_bearer(_header(scope, "authorization"))
                 if not token:
                     # No credential at all: let the SDK answer 401.
                     await self.app(scope, _replay(messages, receive), send)
                     return
 
-                await stack.enter_async_context(connection(pool))
-                record = None
-                try:
-                    record = await User.resolve_token(token)
-                    # ARRAY_AGG over zero rows is NULL, not an empty list.
-                    granted = tuple(record.scope_list or ())
-                except ScheduleManagerError:
-                    # Present but unusable — unknown, revoked, expired, or the
-                    # account is closed.  Delegating keeps every invalid-credential
-                    # response in the SDK's hands; answering 403 here would both
-                    # misreport the cause and bypass its 401 challenge.
-                    record = None
-
-                if record is not None:
-                    if required not in granted:
-                        await self._send_scope_error(send, required)
-                        return
-
-                    # The SDK is about to ask the verifier about this same token.
-                    # Hand over what we just resolved so it does not look it up
-                    # again.  Only successes are published: a failure must still
-                    # be answered by the SDK, and the memo must never outlive this
-                    # request.
-                    reset = publish_resolved(token, record)
+                if pool is not None and self._verifier.needs_database:
+                    await stack.enter_async_context(connection(pool))
+                # The verifier owns the credential check, and the projection
+                # onto the SDK's token shape, so the gate and the SDK cannot
+                # disagree about who is calling.
+                record = await self._verifier.verify_token(token)
+                if record is not None and required not in record.scopes:
+                    await self._send_scope_error(send, required)
+                    return
+                if record is None:
+                    # Present but unusable — unknown, revoked, expired, a wrong
+                    # audience, or the account is closed.  Delegating keeps
+                    # every invalid-credential response in the SDK's hands;
+                    # answering 403 here would both misreport the cause and
+                    # bypass its 401 challenge.
+                    await self.app(scope, _replay(messages, receive), send)
+                    return
+                # The SDK is about to ask the verifier about this same token.
+                # Hand over what we just verified so it does not do the work
+                # again.  Only successes are published: a failure must still be
+                # answered by the SDK, and the memo must never outlive this
+                # request.
+                reset = publish_resolved(token, record)
 
             try:
                 await self.app(scope, _replay(messages, receive), send)
@@ -289,22 +336,31 @@ class _ScopeEnforcement:
         return TOOL_SCOPES.get(name)
 
     async def _send_prm(self, send) -> None:
-        """Serve RFC 9728 metadata with the full scope list.
+        """Serve RFC 9728 metadata for this deployment's identity system.
 
         The SDK derives ``scopes_supported`` from ``required_scopes``, which is
         empty here, so the document is built locally instead of advertising
         nothing.
+
+        In ``agentplane`` mode the client is told where to authenticate: the
+        central issuer, plus the JWKS the service verifies against.  In
+        ``local`` mode there is no authorization server to point at — these
+        tokens are issued here — so the document names this service's own
+        resource rather than sending a client to a host that does not exist.
         """
-        await _send_json(
-            send,
-            200,
-            {
-                "resource": self.resource_url,
-                "authorization_servers": [self.resource_url],
-                "scopes_supported": list(SCOPES),
-                "bearer_methods_supported": ["header"],
-            },
-        )
+        document = {
+            "resource": self._identity.resource,
+            "authorization_servers": [
+                self._identity.issuer
+                if self._identity.is_agentplane
+                else self._identity.resource
+            ],
+            "scopes_supported": list(SCOPES),
+            "bearer_methods_supported": ["header"],
+        }
+        if self._identity.is_agentplane and self._identity.jwks_uri:
+            document["jwks_uri"] = self._identity.jwks_uri
+        await _send_json(send, 200, document)
 
     async def _send_too_large(self, send) -> None:
         await _send_json(send, 413, {"error": "payload_too_large"})
@@ -510,8 +566,22 @@ class _PooledConnectionMiddleware(ServerMiddleware):
 
 
 def build_server() -> MCPServer:
-    """Construct the server with authentication wired in."""
-    server_config = get_server_config()
+    """Construct the server with the deployment's identity system wired in.
+
+    One credential source for the whole process: the deployment selected it
+    (``SCHEDULE_IDENTITY_SYSTEM``), and both the SDK's ``token_verifier`` and
+    the scope gate use that same object.  ``auth_settings`` publishes the
+    issuer the SDK puts in its 401 challenge, and the resource the token's
+    ``aud`` is bound to.
+    """
+    identity = get_identity_config()
+    source = build_credential_source()
+    ASSEMBLY.identity = identity
+    ASSEMBLY.source = source
+    # A locally issued token has no authorization server behind it, so the
+    # service is its own issuer — the same choice the SDK's 401 challenge has
+    # always made here.  In ``agentplane`` mode the central issuer is named.
+    issuer = identity.issuer if identity.is_agentplane else get_server_config().public_url
     return MCPServer(
         "schedule-manager",
         instructions=(
@@ -523,21 +593,16 @@ def build_server() -> MCPServer:
         lifespan=lifespan,
         middleware=[_PooledConnectionMiddleware()],
         token_verifier=SdkTokenVerifier(
+            source,
             # The SDK verifies from its own authentication layer, outside the
             # request middleware, so the verifier needs the pool and a way into
             # a connection scope.  Injected rather than imported: this module
-            # imports `credentials`, so importing back would be a cycle.
+            # imports `credentials`, so importing back would be a cycle.  A
+            # source that needs no database (the JWKS verifier) ignores both.
             pool=lambda: STATE.pool,
             connection=connection,
         ),
-        auth=AuthSettings(
-            issuer_url=server_config.public_url,
-            resource_server_url=server_config.public_url,
-            # Left empty on purpose: the SDK enforces these globally, which would
-            # make every scope all-or-nothing.  _ScopeEnforcement checks per
-            # tool instead, so a read-only token can still read.
-            required_scopes=[],
-        ),
+        auth=auth_settings(issuer, identity.resource),
     )
 
 
@@ -546,22 +611,44 @@ mcp = build_server()
 
 @mcp.tool()
 async def whoami() -> dict:
-    """Report which user this session is acting as, and what the token may do.
+    """Report which identity this session is acting as, and what the token may do.
 
-    Returns the authenticated user's id and username together with the scopes
-    granted to the presented token. Useful for confirming the session is
-    operating on the right account.
+    ``user_id`` is the row-owner key every user-scoped table shares: the
+    ``sm_users.id`` of the local account, or the token's ``sub`` under a central
+    authorization server.  The display name comes from the credential itself
+    (the console directory's own claims) in that mode, so a request never reads
+    another service's user table.
     """
     token = get_access_token()
-    user = await User.find_one(current_user_id())
+    identity = ASSEMBLY.identity or get_identity_config()
+    subject = current_user_id()
+    if identity.is_agentplane:
+        claims = (token.claims if token else None) or {}
+        # The token's own name claims, in decreasing specificity; the subject
+        # (an opaque UUID) is never a display name.
+        username = next(
+            (
+                str(claims[name])
+                for name in ("name", "preferred_username", "email")
+                if claims.get(name)
+            ),
+            subject,
+        )
+    else:
+        user = await User.find_one(subject)
+        username = user.username if user is not None else subject
     return {
-        "user_id": user.id,
-        "username": user.username,
+        "user_id": subject,
+        "username": username,
         "client_id": token.client_id if token else None,
         "scopes": list(token.scopes) if token else [],
-        "expires_at": token.expires_at.isoformat()
-        if token and token.expires_at
-        else None,
+        # The SDK reports ``exp`` as a POSIX timestamp; a client reads it as an
+        # instant, so render it with an offset rather than as a bare integer.
+        "expires_at": (
+            datetime.fromtimestamp(int(token.expires_at), timezone.utc).isoformat()
+            if token is not None and token.expires_at
+            else None
+        ),
     }
 
 
@@ -793,6 +880,8 @@ def build_asgi_app():
     worker's event loop.
     """
     server_config = get_server_config()
+    identity = ASSEMBLY.identity or get_identity_config()
+    source = ASSEMBLY.source or build_credential_source()
     inner = mcp.streamable_http_app(
         stateless_http=True,
         host=server_config.bind_host,
@@ -802,7 +891,16 @@ def build_asgi_app():
             allowed_origins=server_config.effective_allowed_origins(),
         ),
     )
-    return _ScopeEnforcement(inner, server_config.public_url)
+    return _ScopeEnforcement(
+        inner,
+        server_config.public_url,
+        verifier=SdkTokenVerifier(
+            source,
+            pool=lambda: STATE.pool,
+            connection=connection,
+        ),
+        identity=identity,
+    )
 
 
 def run_server() -> None:

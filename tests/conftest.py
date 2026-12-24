@@ -89,17 +89,21 @@ async def tables(db_config) -> AsyncIterator[AsyncPostgresBackend]:
 
 @pytest.fixture
 def as_user():
-    """Bind an identity for one test: ``with as_user(3): ...``."""
+    """Bind an identity for one test: ``with as_user("5"): ...``."""
     from contextlib import contextmanager
 
-    from schedule_manager.identity import reset_cli_user, set_cli_user
+    from rhosocial.agentplane.security import Principal
+
+    from schedule_manager.identity import reset_cli_identity, set_cli_principal
 
     @contextmanager
-    def _bind(user_id: int):
-        token = set_cli_user(user_id, "sm_test")
+    def _bind(user_id: str):
+        tokens = set_cli_principal(
+            Principal(central_user_id=str(user_id)), "sm_test"
+        )
         try:
             yield user_id
         finally:
-            reset_cli_user(token)
+            reset_cli_identity(tokens)
 
     return _bind

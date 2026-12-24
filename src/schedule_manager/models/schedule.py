@@ -58,7 +58,9 @@ class Schedule(
     id: Optional[int] = None
     #: Placeholder only — ``UserOwnedMixin.prepare_save_data`` overwrites it on
     #: every write, so the value a caller supplies is never what gets stored.
-    user_id: int = 0
+    #: A text key: the token's ``sub`` in ``agentplane`` mode, the
+    #: ``sm_users.id`` UUID in ``local`` mode.
+    user_id: str = ""
     title: str = ""
     description: Optional[str] = None
     status: str = "pending"

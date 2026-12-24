@@ -16,11 +16,21 @@
 
 ```
 HTTP 请求
-  BearerAuthBackend → TokenTableVerifier → User.resolve_token()   ← 哈希查库 + 校验，每次请求一次
+  Authorization: Bearer <token>
+      → 凭证源（部署时按 SCHEDULE_IDENTITY_SYSTEM 选定一次）
+          local:      ApiTokenCredentialSource → User.resolve_token()  ← 查库 + 校验（每次请求一次）
+          agentplane: AgentplaneCredentialSource → JwtTokenVerifier   ← 本地 JWKS 验签；不读账号表、不回源发行者
       → 写 auth_context_var（SDK 挂载的 AuthContextMiddleware）
   → 工具执行
-      → Schedule.query() → current_user_id() → WHERE user_id = <已验证>   ← 零解析
+      → Schedule.query() → current_user_id() → WHERE user_id = <sub 或本地 UUID>   ← 零解析
 ```
+
+**身份体系在部署时选定一次**：`SCHEDULE_IDENTITY_SYSTEM=local|agentplane`。
+`local` 用本服务自己的账号与不透明令牌（`sm_users` / `sm_api_tokens`）；`agentplane`
+用中心 OIDC 发行者（Keycloak）签发的短期 JWT，在本地按缓存的 JWKS 校验签名、`iss`、
+`aud`、`exp`，请求路径不读账号表、也不回源发行者。两种模式下 `user_id` 都是同一种
+不透明**文本**键——`agentplane` 是令牌的 `sub`，`local` 是本地生成的 UUID——所以
+不需要 `sub` → 本地行的投影表；显示名来自令牌自带的 claims（控制台目录快照）。
 
 三条强制点，覆盖全部读写路径：
 
@@ -95,11 +105,12 @@ schedule-manager user open --username alice --label laptop
 | `sm_users` | `username` 唯一、`is_active` | 账户。销户是停用不是删除，历史归属必须可追溯 |
 | `sm_api_tokens` | `token_hash` 唯一、`revoked_at`、`expires_at` | `user_id` → `sm_users` `ON DELETE RESTRICT` |
 | `sm_api_token_scopes` | 复合主键 `(api_token_id, scope)` | 一行一个 scope；`ON DELETE CASCADE`（子集合无独立含义） |
-| `sm_schedules` | `user_id` | → `sm_users` `ON DELETE RESTRICT`，其余字段同旧版 |
+| `sm_schedules` | `user_id` | 不透明文本键（`sub` 或本地 UUID），**不**指向 `sm_users`：`agentplane` 模式下本服务没有该用户的账号行；其余字段同旧版 |
 
-`ON DELETE` 语义按关系性质区分：`sm_schedules` / `sm_api_tokens` 指向 `sm_users` 用
-`RESTRICT`（承载独立数据，不能连带清空）；`sm_api_token_scopes` 指向 `sm_api_tokens`
-用 `CASCADE`（子集合，令牌没了就是垃圾）。
+`ON DELETE` 语义按关系性质区分：`sm_api_tokens` 指向 `sm_users` 用 `RESTRICT`
+（承载独立数据，不能连带清空）；`sm_api_token_scopes` 指向 `sm_api_tokens`
+用 `CASCADE`（子集合，令牌没了就是垃圾）。`sm_schedules.user_id` 刻意不建外键——
+它承载的可能是本服务根本没有行的外部身份，外键会直接拒绝写入而不是如实记录归属。
 
 **scope 是封闭词表**：`schedule.schedules:read`、`schedule.schedules:write`。命名空间是
 `<app_id>.<resource>:<action>`，`app_id`（`schedule`）与 `/.well-known/agent-app.json`
@@ -402,11 +413,12 @@ with as_user(7):
 
 ```
 src/schedule_manager/
-├── config.py       # DB / 服务端 / 令牌配置
+├── config.py       # DB / 服务端 / 身份体系配置
 ├── db.py           # 共享 backend 装配（见下）
 ├── errors.py       # 三个领域异常
-├── identity.py     # current_user_id()，身份唯一出口
-├── auth.py         # SDK TokenVerifier 薄适配器
+├── identity.py     # current_user_id()，身份唯一出口（文本键）
+├── auth.py         # 按工具的 scope 表 + 每请求一次的解析备忘
+├── credentials.py  # 按部署选定的凭证源（local 令牌表 | agentplane JWKS）
 ├── manifest.py     # /.well-known/agent-app.json 的类型化清单模型
 ├── models/         # base.py / user.py / token.py / schedule.py
 ├── schema/         # queries.py / migrations.py / _column.py

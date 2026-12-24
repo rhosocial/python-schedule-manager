@@ -16,11 +16,12 @@ user that token resolves to.
 
 ```
 src/schedule_manager/
-├── config.py       # DB + server + token configuration (env vars, .env fallback)
+├── config.py       # DB + server + identity-system configuration (env vars, .env)
 ├── db.py           # shared backend wiring — see the note below
 ├── errors.py       # Unauthenticated / AccountClosed / UsernameTaken
-├── identity.py     # current_user_id(): the only place identity is read
-├── auth.py         # SDK TokenVerifier, a thin adapter over User.resolve_token
+├── identity.py     # current_user_id(): the only place identity is read (a text key)
+├── auth.py         # per-tool scope table + one-resolution-per-request memo
+├── credentials.py  # credential source of the selected identity system
 ├── models/         # ActiveRecord models
 │   ├── base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin
 │   ├── user.py     # User + UserAccountMixin
@@ -63,7 +64,9 @@ cross-user data leak.
    `_ScopeEnforcement` at the ASGI layer, because only there can a 403 be
    produced; a `ServerMiddleware` would surface as a JSON-RPC error under a 200.
    A token that cannot be resolved is passed through untouched so the SDK owns
-   every 401. The scope vocabulary is defined **once**, in `models/user.py`.
+   every 401. The gate resolves the credential through the deployment's source
+   (`credentials.py`), which is what keeps `agentplane` mode off the account
+   tables. The scope vocabulary is defined **once**, in `models/user.py`.
 
 5. **`sm_api_tokens` stores only a SHA-256 digest.** There is no plaintext
    column and none may be added. Tokens are 256-bit random secrets, so a slow
@@ -82,11 +85,19 @@ cross-user data leak.
 7. **Management commands need no token.** `user open` provisions the first
    token, so requiring one would be circular. `user` and `token` are authorised
    by local access — whoever can run the process already holds the database
-   credentials in its environment. They must never be exposed over the network.
+   credentials in its environment. They must never be exposed over the network,
+   they exist only under `SCHEDULE_IDENTITY_SYSTEM=local`, and the server
+   startup never invokes them.
 
-8. **Tokens are opaque, not JWT.** They are bound to this service by
-   construction, so there is no `aud` confusion to guard against, and revocation
-   is immediate. There is no client-supplied identity assertion to validate.
+8. **The identity system is chosen at deployment; the row owner is a text key.**
+   `SCHEDULE_IDENTITY_SYSTEM` is `local` (this service's own opaque tokens,
+   bound by construction, revocation immediate) or `agentplane` (a central
+   OIDC issuer's JWTs, verified locally against a cached JWKS with no
+   request-path round trip to the issuer). `sm_users.id`,
+   `sm_api_tokens.user_id` and `sm_schedules.user_id` are one `VARCHAR(64)`
+   type in both modes: the token's `sub` under `agentplane`, a locally minted
+   UUID under `local`. There is no projection table mapping one onto the other,
+   and display names come from the token's own claims.
 
 9. **Every table is prefixed `sm_`.** The database may be shared with other
    services, and `users` / `schedules` are names another service will also want.
@@ -96,6 +107,12 @@ cross-user data leak.
    namespace, so a colliding index name takes down the whole provisioning
    migration. Adding a table without the prefix is a cross-service outage
    waiting for someone else's deploy.
+
+10. **`agentplane` mode never reads this service's account tables on the
+    request path.** The credential check is the JWT alone, and `whoami` answers
+    from the token. `sm_users` and `sm_api_tokens` exist for `local` mode and
+    its management commands; a deployment without them must still serve every
+    tool.
 
 ## Rules
 

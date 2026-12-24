@@ -11,7 +11,6 @@ import pytest
 from dateutil.tz import tzutc
 
 from schedule_manager.errors import ScheduleManagerError, Unauthenticated
-from schedule_manager.identity import set_cli_user
 from schedule_manager.models import SCOPES, ApiToken, Schedule, User
 
 

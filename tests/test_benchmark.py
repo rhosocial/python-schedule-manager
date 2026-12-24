@@ -482,7 +482,8 @@ async def seeded():
     """Create the dataset: N identities with M schedules each, plus tokens."""
     from schedule_manager.config import configure_logging, get_db_config
     from schedule_manager.db import close_pool, connection, create_pool
-    from schedule_manager.identity import reset_cli_user, set_cli_user
+    from rhosocial.agentplane.security import Principal
+    from schedule_manager.identity import set_cli_principal
     from schedule_manager.models import SCOPES, Schedule, User
     from schedule_manager.schema import create_all, drop_all
 
@@ -500,7 +501,9 @@ async def seeded():
                 user, token = await User.open_account(
                     f"bench{index}_{SEED}", scopes=SCOPES, label=f"bench-{index}"
                 )
-                set_cli_user(user.id, token)
+                set_cli_principal(
+                    Principal(central_user_id=str(user.id)), token
+                )
                 records = [
                     Schedule(
                         title=f"task-{index}-{n} {rng.choice(('alpha','beta','gamma'))}",

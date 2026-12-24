@@ -114,7 +114,9 @@ class ApiToken(DefaultTimestampMixin, AsyncActiveRecord):
     c: ClassVar[FieldProxy] = FieldProxy()
 
     id: Optional[int] = None
-    user_id: int
+    #: The owner's ``sm_users.id``: a text key, shared with every other
+    #: user-scoped column (see :mod:`schedule_manager.identity`).
+    user_id: str
     token_hash: str
     label: Optional[str] = None
     expires_at: Optional[datetime] = None

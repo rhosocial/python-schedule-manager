@@ -15,7 +15,7 @@ import subprocess
 import sys
 from typing import Any
 
-from .config import configure_logging, get_db_config
+from .config import configure_logging, get_db_config, get_identity_config
 
 
 class SchemaDeploy:
@@ -63,7 +63,16 @@ def main() -> None:
     try:
         SchemaDeploy().run()
         print("Schema ensured.  See the CLI output above for the applied steps.")
-        print("Next: schedule-manager user open --username <name>   (prints a token once)")
+        if get_identity_config().is_agentplane:
+            print(
+                "Accounts and tokens come from the central identity system; the "
+                "'user' / 'token' commands are not used in this mode."
+            )
+        else:
+            print(
+                "Next: schedule-manager user open --username <name>   "
+                "(prints a token once)"
+            )
     except subprocess.CalledProcessError as exc:
         print(
             f"schedule-manager-setup-db failed: the backend CLI exited {exc.returncode}",

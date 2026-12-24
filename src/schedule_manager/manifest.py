@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import (
     BaseModel,
@@ -30,6 +30,9 @@ from pydantic import (
 
 from . import __version__
 from .models.user import APP_ID, READ, SCOPES, WRITE
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .config import IdentityConfig
 
 SCHEMA_VERSION = 1
 
@@ -225,9 +228,32 @@ class ScheduleManifest:
         )
 
     @classmethod
-    def build(cls, public_url: str) -> AppManifest:
-        """Assemble the document for a deployment reachable at *public_url*."""
+    def build(
+        cls, public_url: str, *, identity: "IdentityConfig | None" = None
+    ) -> AppManifest:
+        """Assemble the document for a deployment reachable at *public_url*.
+
+        *identity* is the deployment's selected identity system, when the caller
+        knows it.  The ``identity`` block is what tells the management plane how
+        a token is bound: a self-issued opaque token here, or a central issuer's
+        claims (``sub``, ``aud``) under ``agentplane``.  Publishing the wrong
+        binding would have the console offer a login this service cannot check.
+        """
         base = public_url.rstrip("/")
+        described_identity = (
+            {
+                "binding": "token_claims",
+                "issuer": identity.issuer,
+                "audience": identity.audience,
+                "scopes": list(SCOPES),
+            }
+            if identity is not None and identity.is_agentplane
+            else {
+                "binding": "self_issued_token",
+                "audience": APP_ID,
+                "scopes": list(SCOPES),
+            }
+        )
         return AppManifest(
             app_id=APP_ID,
             name=cls.NAME,
@@ -242,16 +268,11 @@ class ScheduleManifest:
                 "live": f"{base}{cls.LIVE_PATH}",
                 "ready": f"{base}{cls.READY_PATH}",
             },
-            # Opaque, self-issued bearer tokens today; ``token_claims`` becomes
-            # the binding when the Keycloak/OIDC client lands.
-            identity={
-                "binding": "self_issued_token",
-                "audience": APP_ID,
-                "scopes": list(SCOPES),
-            },
+            identity=described_identity,
             permissions=cls.permissions(),
             capabilities={
-                "directory_snapshot": False,
+                "directory_snapshot": identity is not None
+                and identity.is_agentplane,
                 "surfaces": ["mcp", "cli"],
             },
         )
