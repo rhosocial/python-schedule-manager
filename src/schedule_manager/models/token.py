@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Optional
 
 from rhosocial.activerecord.base.field_proxy import FieldProxy
 from rhosocial.activerecord.base.fields import DerivedField
-from rhosocial.activerecord.backend.expression.core import Subquery
+from rhosocial.activerecord.backend.expression import Subquery
 from rhosocial.activerecord.backend.expression.functions.array import array_agg
 from rhosocial.activerecord.field.composite_pk import CompositePKMixin
 from rhosocial.activerecord.field.timestamp import DefaultTimestampMixin
@@ -104,8 +104,12 @@ class ApiToken(DefaultTimestampMixin, AsyncActiveRecord):
     select them — they are opt-in and cost a subquery each.
     """
 
-    __table_name__ = "sm_api_tokens"
-    __pk_auto_generated__ = True
+    __primary_key__ = "id"
+
+    @classmethod
+    def table_name(cls) -> str:
+        """The table this model's rows live in."""
+        return "sm_api_tokens"
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
@@ -124,8 +128,12 @@ class ApiToken(DefaultTimestampMixin, AsyncActiveRecord):
 class ApiTokenScope(CompositePKMixin, AsyncActiveRecord):
     """One granted scope per row; a token with no rows can do nothing."""
 
-    __table_name__ = "sm_api_token_scopes"
     __primary_key__ = ("api_token_id", "scope")
+
+    @classmethod
+    def table_name(cls) -> str:
+        """The table this model's rows live in."""
+        return "sm_api_token_scopes"
 
     c: ClassVar[FieldProxy] = FieldProxy()
 

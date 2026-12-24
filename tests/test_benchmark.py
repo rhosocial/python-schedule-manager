@@ -144,12 +144,10 @@ class Server:
         port: int,
         pool_max: int | None = None,
         *,
-        migrate: bool = True,
         workers: int = 1,
     ) -> None:
         self.port = port
         self.pool_max = pool_max
-        self.migrate = migrate
         self.workers = workers
         self.proc: subprocess.Popen | None = None
         self.log_path = f"/tmp/schedule-bench-{port}.log"
@@ -165,7 +163,6 @@ class Server:
         env["SCHEDULE_POOL_MIN"] = "1"
         env["SCHEDULE_POOL_MAX"] = str(self.pool_max or POOL_MAX)
         env["SCHEDULE_LOG_LEVEL"] = "ERROR"
-        env["SCHEDULE_AUTO_MIGRATE"] = "1" if self.migrate else "0"
         env["SCHEDULE_WORKERS"] = str(self.workers)
         self._log = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
@@ -344,7 +341,7 @@ def test_connection_sweep(seeded):
                 port = _free_port()
                 # Schema is ensured once by the `seeded` fixture; letting every
                 # instance do it would serialise the level on DDL locks.
-                server = Server(port, pool_max=1, migrate=False)
+                server = Server(port, pool_max=1)
                 server.__enter__()
                 servers.append(server)
                 ports.append(port)
@@ -437,7 +434,7 @@ def test_worker_scaling(seeded):
     for workers in WORKER_LEVELS:
         pool_max = max(1, budget // workers)
         port = _free_port()
-        server = Server(port, pool_max=pool_max, migrate=False, workers=workers)
+        server = Server(port, pool_max=pool_max, workers=workers)
         try:
             server.__enter__()
             # One client process per worker keeps the client from being the cap.

@@ -43,11 +43,15 @@ class Schedule(
     caller cannot reach another user's row by passing a different id.
     """
 
-    __table_name__ = "sm_schedules"
-    __pk_auto_generated__ = True
+    __primary_key__ = "id"
     __query_class__ = UserScopedQuery
     __jsonb_list_fields__ = _JSON_LIST_FIELDS
     __jsonb_object_fields__ = _JSON_OBJECT_FIELDS
+
+    @classmethod
+    def table_name(cls) -> str:
+        """The table this model's rows live in."""
+        return "sm_schedules"
 
     c: ClassVar[FieldProxy] = FieldProxy()
 

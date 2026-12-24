@@ -1,34 +1,74 @@
-"""Database schema setup. Run as: schedule-manager-setup-db"""
+# src/schedule_manager/setup_db.py
+"""Database schema setup.  Run as: ``schedule-manager-setup-db``.
+
+The schema is the named queries in :mod:`schedule_manager.schema.queries`,
+applied in order by :mod:`schedule_manager.schema.migrations`; this script
+supplies the connection and hands the work to the PostgreSQL backend CLI.  It
+does not render or execute DDL itself, so the deploy step and an operator
+running the CLI by hand do exactly the same thing.
+"""
 
 from __future__ import annotations
 
-import asyncio
+import os
+import subprocess
 import sys
+from typing import Any
 
 from .config import configure_logging, get_db_config
-from .db import close_pool, connection, create_pool
-from .schema import create_all
 
 
-async def _async_main() -> None:
-    configure_logging()
-    config = get_db_config()
-    pool = await create_pool(config)
-    configure_logging()
-    try:
-        async with connection(pool) as backend:
-            tables = await create_all(backend)
-        print(f"Tables {', '.join(tables)} ensured in database '{config.database}'.")
-        print("Next: schedule-manager user open --username <name>   (prints a token once)")
-    finally:
-        await close_pool(pool)
+class SchemaDeploy:
+    """Apply this service's named migrations through the backend CLI."""
+
+    #: The backend whose dialect the named queries are written for.
+    BACKEND = "rhosocial.activerecord.backend.impl.postgres"
+
+    #: The named migration that applies ``CREATE_STATEMENTS`` in order.
+    MIGRATION = "schedule_manager.schema.migrations.CreateSchema"
+
+    @staticmethod
+    def environment(config: Any) -> dict[str, str]:
+        """The CLI's connection variables, from this service's configuration.
+
+        Passed through the environment rather than ``--password``: an argument
+        is visible in the process list and in shell history, and the CLI already
+        reads these names.
+        """
+        return {
+            "POSTGRES_HOST": config.host,
+            "POSTGRES_PORT": str(config.port),
+            "POSTGRES_DATABASE": config.database,
+            "POSTGRES_USER": config.username,
+            "POSTGRES_PASSWORD": config.password,
+        }
+
+    def run(self, direction: str = "up") -> None:
+        """Invoke ``named-migration`` for this service's provisioning step."""
+        config = get_db_config()
+        argv = [
+            sys.executable,
+            "-m",
+            self.BACKEND,
+            "named-migration",
+            self.MIGRATION,
+            "--direction",
+            direction,
+        ]
+        subprocess.run(argv, env={**os.environ, **self.environment(config)}, check=True)
 
 
 def main() -> None:
+    configure_logging()
     try:
-        asyncio.run(_async_main())
-    except Exception as exc:
-        print(f"schedule-manager-setup-db failed: {exc}", file=sys.stderr)
+        SchemaDeploy().run()
+        print("Schema ensured.  See the CLI output above for the applied steps.")
+        print("Next: schedule-manager user open --username <name>   (prints a token once)")
+    except subprocess.CalledProcessError as exc:
+        print(
+            f"schedule-manager-setup-db failed: the backend CLI exited {exc.returncode}",
+            file=sys.stderr,
+        )
         raise SystemExit(1) from exc
 
 

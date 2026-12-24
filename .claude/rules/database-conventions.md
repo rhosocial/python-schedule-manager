@@ -101,21 +101,32 @@ Validation runs automatically before `save()`.
 ## DDL / Schema Setup
 
 Schema creation is **not** exposed in MCP/CLI tools (prevents privilege
-escalation). Use the standalone script:
+escalation), and the running service never writes DDL: provisioning is a deploy
+step. Use the standalone script:
 
 ```bash
 schedule-manager-setup-db
 ```
 
-It runs `schema.create_all()`. DDL is hand-written in `schema/`, one module per
-table; `rhosocial-activerecord` no longer renders DDL from a model.
+It hands the work to the PostgreSQL backend CLI, which is also usable directly:
 
-There is no migration path. Every statement is `IF NOT EXISTS`, and a database
-carrying an older shape is not upgraded in place.
+```bash
+python -m rhosocial.activerecord.backend.impl.postgres named-migration \
+    schedule_manager.schema.migrations.CreateSchema --direction up
+```
 
-Indexes must be standalone `CreateIndexExpression` statements — the formatter
-rejects them inside `CREATE TABLE` with `UnsupportedFeatureError`
-(`dialect/mixins/ddl_table.py:613-620`).
+The statements are the named queries in `schema/queries.py`: plain functions
+that take the dialect and return typed PostgreSQL DDL, addressable one by one
+through `named-expression <module>.<function>`. `schema/migrations.py` orders
+them, and `schema/__init__.py` exposes the same definitions to the tests through
+`resolve_named_expression`, so the schema is written down once.
+
+There is no migration path. Every CREATE is `IF NOT EXISTS` and every DROP is
+`IF EXISTS`, and a database carrying an older shape is not upgraded in place.
+
+Indexes are standalone `CreateIndexStatement`s: PostgreSQL's planner suggests
+the split layout, and an inline index is refused on it. Index names are
+schema-global, so every one carries the `sm_` prefix.
 
 ## Backend Configuration
 
@@ -131,8 +142,10 @@ resulting backend with the rest:
 from .db import connect
 
 backend = await connect()          # or await connect(config)
-await create_all(backend)
 ```
+
+`backend.execute` is for statements the ORM cannot express; it must not be used
+for a table read (see "Forbidden Query Paths").
 
 The Postgres backend keeps a single connection and its transaction state is
 instance-level, so a nested `backend.transaction()` would commit the enclosing

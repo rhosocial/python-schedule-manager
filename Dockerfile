@@ -79,9 +79,9 @@ WORKDIR /app
 ENV SCHEDULE_BIND_HOST=0.0.0.0 \
     SCHEDULE_BIND_PORT=8000
 
-# Startup must not issue the DDL: replicas boot together and would contend on the
-# same locks.  Run `schedule-manager-setup-db` as a deploy step instead.
-ENV SCHEDULE_AUTO_MIGRATE=0
+# Startup must not issue the DDL: provisioning is a deploy step, so the image
+# carries no switch that could turn it on.  Run `schedule-manager-setup-db` (or
+# the backend `named-migration` it invokes) before the server starts.
 
 EXPOSE 8000
 

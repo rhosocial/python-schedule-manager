@@ -26,10 +26,11 @@ src/schedule_manager/
 │   ├── user.py     # User + UserAccountMixin
 │   ├── token.py    # ApiToken + ApiTokenScope
 │   └── schedule.py # Schedule
-├── schema/         # hand-written PostgreSQL DDL (IF NOT EXISTS; no migrations)
-│   ├── _column.py  # column() / create_index() helpers
-│   ├── users.py  tokens.py  schedules.py
-│   └── __init__.py # create_all() / drop_all()
+├── schema/         # PostgreSQL DDL as named queries (IF NOT EXISTS; no migrations)
+│   ├── _column.py  # ColumnClauses / StatementClauses builders
+│   ├── queries.py  # one named expression per statement (CLI-executable)
+│   ├── migrations.py # CreateSchema: applies them in order
+│   └── __init__.py # ordering metadata + programmatic apply for tests
 ├── mcp_server.py   # Streamable HTTP MCP server
 ├── cli.py          # CLI entry point
 └── setup_db.py     # schema bootstrap
@@ -89,12 +90,12 @@ cross-user data leak.
 
 9. **Every table is prefixed `sm_`.** The database may be shared with other
    services, and `users` / `schedules` are names another service will also want.
-   A table name is declared once, on the model (`__table_name__`); `schema/`
-   reads it back with `Model.table_name()` rather than repeating the string, and
-   index names are derived from the table name for the same reason — PostgreSQL
-   puts every index in one namespace, so a colliding index name takes down the
-   whole `create_all`. Adding a table without the prefix is a cross-service
-   outage waiting for someone else's deploy.
+   A table name is declared once, on the model (`table_name()`); `schema/`
+   reads it back rather than repeating the string, and index names are derived
+   from the table name for the same reason — PostgreSQL puts every index in one
+   namespace, so a colliding index name takes down the whole provisioning
+   migration. Adding a table without the prefix is a cross-service outage
+   waiting for someone else's deploy.
 
 ## Rules
 
