@@ -76,8 +76,8 @@ WORKDIR /app
 # 0.0.0.0 is not a default in config.py — it falls back to 127.0.0.1, which inside a
 # container is unreachable from outside.  The image has to fix that, or every
 # deployment starts with a server nobody can talk to.
-ENV SCHEDULE_BIND_HOST=0.0.0.0 \
-    SCHEDULE_BIND_PORT=8000
+ENV RHOSOCIAL_SCHEDULE_BIND_HOST=0.0.0.0 \
+    RHOSOCIAL_SCHEDULE_BIND_PORT=8000
 
 # Startup must not issue the DDL: provisioning is a deploy step, so the image
 # carries no switch that could turn it on.  Run `schedule-manager-setup-db` (or
@@ -89,7 +89,7 @@ EXPOSE 8000
 # cannot drift apart.  No curl in a slim image, and the bind host has to be mapped
 # back from 0.0.0.0 to something connectable.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD ["python", "-c", "import os, sys, urllib.request as u; h = os.environ['SCHEDULE_BIND_HOST']; h = '127.0.0.1' if h in ('0.0.0.0', '::', '') else h; p = os.environ['SCHEDULE_BIND_PORT']; sys.exit(0 if u.urlopen('http://%s:%s/healthz' % (h, p), timeout=3).status == 200 else 1)"]
+    CMD ["python", "-c", "import os, sys, urllib.request as u; h = os.environ['RHOSOCIAL_SCHEDULE_BIND_HOST']; h = '127.0.0.1' if h in ('0.0.0.0', '::', '') else h; p = os.environ['RHOSOCIAL_SCHEDULE_BIND_PORT']; sys.exit(0 if u.urlopen('http://%s:%s/healthz' % (h, p), timeout=3).status == 200 else 1)"]
 
 # Exec form, so SIGTERM reaches uvicorn and the lifespan's `close_pool` runs; a shell
 # wrapper here would leave connections to Postgres to be reaped by the OS.

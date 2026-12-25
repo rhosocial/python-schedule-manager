@@ -17,7 +17,7 @@
 ```
 HTTP 请求
   Authorization: Bearer <token>
-      → 凭证源（部署时按 SCHEDULE_IDENTITY_SYSTEM 选定一次）
+      → 凭证源（部署时按 RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM 选定一次）
           local:      ApiTokenCredentialSource → User.resolve_token()  ← 查库 + 校验（每次请求一次）
           agentplane: AgentplaneCredentialSource → JwtTokenVerifier   ← 本地 JWKS 验签；不读账号表、不回源发行者
       → 写 auth_context_var（SDK 挂载的 AuthContextMiddleware）
@@ -25,7 +25,7 @@ HTTP 请求
       → Schedule.query() → current_user_id() → WHERE user_id = <sub 或本地 UUID>   ← 零解析
 ```
 
-**身份体系在部署时选定一次**：`SCHEDULE_IDENTITY_SYSTEM=local|agentplane`。
+**身份体系在部署时选定一次**：`RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM=local|agentplane`。
 `local` 用本服务自己的账号与不透明令牌（`sm_users` / `sm_api_tokens`）；`agentplane`
 用中心 OIDC 发行者（Keycloak）签发的短期 JWT，在本地按缓存的 JWKS 校验签名、`iss`、
 `aud`、`exp`，请求路径不读账号表、也不回源发行者。两种模式下 `user_id` 都是同一种
@@ -72,14 +72,16 @@ cp .env.example .env
 
 | 变量 | 说明 |
 |---|---|
-| `SCHEDULE_DB_HOST` / `_PORT` / `_NAME` / `_USER` / `_PASSWORD` | 数据库连接 |
-| `SCHEDULE_TOKEN` | 本地调用者的 Bearer 令牌（明文仅此一份，库里只存哈希） |
-| `SCHEDULE_TOKEN_FILE` | 令牌文件路径，**优先于** `SCHEDULE_TOKEN`；可 `chmod 600` |
-| `SCHEDULE_BIND_HOST` / `_BIND_PORT` | 远程服务监听地址，默认 `127.0.0.1:8000` |
-| `SCHEDULE_PUBLIC_URL` | 对外可达 URL，即 OAuth 资源标识；非本地必须 HTTPS |
-| `SCHEDULE_ALLOWED_HOSTS` / `_ALLOWED_ORIGINS` | DNS rebinding 防护白名单 |
+| `RHOSOCIAL_SCHEDULE_DB_HOST` / `_PORT` / `_NAME` / `_USER` / `_PASSWORD` | 数据库连接 |
+| `RHOSOCIAL_SCHEDULE_TOKEN` | 本地调用者的 Bearer 令牌（明文仅此一份，库里只存哈希） |
+| `RHOSOCIAL_SCHEDULE_TOKEN_FILE` | 令牌文件路径，**优先于** `RHOSOCIAL_SCHEDULE_TOKEN`；可 `chmod 600` |
+| `RHOSOCIAL_SCHEDULE_BIND_HOST` / `_BIND_PORT` | 远程服务监听地址，默认 `127.0.0.1:8000` |
+| `RHOSOCIAL_SCHEDULE_PUBLIC_URL` | 对外可达 URL，即 OAuth 资源标识；非本地必须 HTTPS |
+| `RHOSOCIAL_SCHEDULE_ALLOWED_HOSTS` / `_ALLOWED_ORIGINS` | DNS rebinding 防护白名单 |
 
-`SCHEDULE_TOKEN_FILE` 更安全：导出到环境变量的值在 `/proc/<pid>/environ` 里可见，
+`SCHEDULE_*` 这类无品牌前缀的旧名在本次发布仍作为别名接受，下个版本移除。
+
+`RHOSOCIAL_SCHEDULE_TOKEN_FILE` 更安全：导出到环境变量的值在 `/proc/<pid>/environ` 里可见，
 文件可以只让本人读。
 
 ### 初始化与开户
@@ -142,11 +144,11 @@ schedule-manager user open --username alice --label laptop
 schedule-manager-mcp
 ```
 
-监听 `SCHEDULE_BIND_HOST:SCHEDULE_BIND_PORT`，MCP 端点在 `/mcp`。
+监听 `RHOSOCIAL_SCHEDULE_BIND_HOST:RHOSOCIAL_SCHEDULE_BIND_PORT`，MCP 端点在 `/mcp`。
 
 **DNS rebinding 防护只在绑定地址是 loopback 时自动开启**
 （另见 agentplane 的 `transport_security` 参数）。部署到真实域名上必须显式设置
-`SCHEDULE_ALLOWED_HOSTS` / `SCHEDULE_ALLOWED_ORIGINS`，否则端点处于无保护状态。
+`RHOSOCIAL_SCHEDULE_ALLOWED_HOSTS` / `RHOSOCIAL_SCHEDULE_ALLOWED_ORIGINS`，否则端点处于无保护状态。
 
 ### 认证与授权
 
@@ -212,7 +214,7 @@ scope 按**单个工具**判定，而不是全局：
 ```
 
 - `oauth: false` 关闭 opencode 的自动 OAuth 探测——服务端用的是静态令牌。
-- `url` 里的 host:port 必须和容器启动时的 `SCHEDULE_PUBLIC_URL` 一致，否则 Host 头
+- `url` 里的 host:port 必须和容器启动时的 `RHOSOCIAL_SCHEDULE_PUBLIC_URL` 一致，否则 Host 头
   对不上，被 DNS-rebinding 防护挡成 421。
 - **不要把令牌放进 `command` 的 args**，那会出现在 `ps aux` 里。
 
@@ -223,14 +225,14 @@ scope 按**单个工具**判定，而不是全局：
 
 所以令牌可以直接写在全局配置里，不必依赖环境变量。代价是这个文件从此是一份明文凭据，
 安全性取决于该文件的权限——它等价于把令牌放在一个 `0600` 的文件里，而不是放在
-`SCHEDULE_TOKEN` 环境变量里（后者任何能读 `/proc/<pid>/environ` 的进程都能看到）。
-想让它离开明文，opencode 提供了 `{file:...}`，语义等同 `SCHEDULE_TOKEN_FILE`：
+`RHOSOCIAL_SCHEDULE_TOKEN` 环境变量里（后者任何能读 `/proc/<pid>/environ` 的进程都能看到）。
+想让它离开明文，opencode 提供了 `{file:...}`，语义等同 `RHOSOCIAL_SCHEDULE_TOKEN_FILE`：
 
 ```json
 "headers": { "Authorization": "Bearer {file:~/.config/schedule-manager/token}" }
 ```
 
-**如果这份配置要入库，就必须用 `{env:SCHEDULE_TOKEN}` 而不是字面量。** 写死
+**如果这份配置要入库，就必须用 `{env:RHOSOCIAL_SCHEDULE_TOKEN}` 而不是字面量。** 写死
 `"Bearer sm_alice"`，同事 clone 仓库后他的 opencode 就成了 alice——那个形式本身就是防
 "入库配置冒充身份"的手段。本仓库没有项目级 `opencode.json`，正是因为这个取舍。
 
@@ -254,7 +256,7 @@ config 只在启动时加载，改完**必须重启 opencode**。
 export OPENCODE_CONFIG_CONTENT='{"mcp":{"schedule-manager":{
   "type":"remote","url":"http://127.0.0.1:8000/mcp","enabled":true,
   "oauth":false,"timeout":60000,
-  "headers":{"Authorization":"Bearer {env:SCHEDULE_TOKEN}"}}}}'
+  "headers":{"Authorization":"Bearer {env:RHOSOCIAL_SCHEDULE_TOKEN}"}}}}'
 opencode
 ```
 
@@ -310,16 +312,16 @@ setuptools 扫包要几分钟，在原生文件系统上是几秒。
 
 | ENV | 值 | 原因 |
 |---|---|---|
-| `SCHEDULE_BIND_HOST` | `0.0.0.0` | 默认是 `127.0.0.1`，容器内等于外部不可达 |
+| `RHOSOCIAL_SCHEDULE_BIND_HOST` | `0.0.0.0` | 默认是 `127.0.0.1`，容器内等于外部不可达 |
 | `HEALTHCHECK` | 打 `/healthz` | `python:3.12-slim` 里没有 curl |
 
 必须**运行时**传入的：
 
 | ENV | 说明 |
 |---|---|
-| `SCHEDULE_DB_*` | `.env` 不会被打进镜像（里面有密码和 `SCHEDULE_TOKEN`） |
-| `SCHEDULE_PUBLIC_URL` | 客户端实际访问的 HTTPS 地址，也是令牌绑定的 resource id |
-| `SCHEDULE_ALLOWED_HOSTS` / `_ORIGINS` | 默认允许列表由 `PUBLIC_URL` 推导，反代改写 Host 时要显式给 |
+| `RHOSOCIAL_SCHEDULE_DB_*` | `.env` 不会被打进镜像（里面有密码和 `RHOSOCIAL_SCHEDULE_TOKEN`） |
+| `RHOSOCIAL_SCHEDULE_PUBLIC_URL` | 客户端实际访问的 HTTPS 地址，也是令牌绑定的 resource id |
+| `RHOSOCIAL_SCHEDULE_ALLOWED_HOSTS` / `_ORIGINS` | 默认允许列表由 `RHOSOCIAL_SCHEDULE_PUBLIC_URL` 推导，反代改写 Host 时要显式给 |
 
 连接数 = **副本数 × workers × pool_max**，总量控制在 32 以内；调 worker 前先看
 这个乘积。
@@ -330,7 +332,7 @@ setuptools 扫包要几分钟，在原生文件系统上是几秒。
 ## CLI
 
 ```bash
-export SCHEDULE_TOKEN=sm_xxx
+export RHOSOCIAL_SCHEDULE_TOKEN=sm_xxx
 schedule-manager whoami
 schedule-manager create --title '团队站会' --priority 3
 schedule-manager list --status pending --sort-by priority
@@ -352,7 +354,7 @@ CLI 与远程 MCP 接受**同一种凭据**，所以一个令牌两边都能用�
 
 | 选项 | 说明 |
 |---|---|
-| `--token` | Bearer 令牌，回落到 `SCHEDULE_TOKEN` → `SCHEDULE_TOKEN_FILE` |
+| `--token` | Bearer 令牌，回落到 `RHOSOCIAL_SCHEDULE_TOKEN` → `RHOSOCIAL_SCHEDULE_TOKEN_FILE` |
 | `--human` | 人类可读文本 |
 | `--describe` | JSON Schema 并退出 |
 | `--help` | 帮助 |
