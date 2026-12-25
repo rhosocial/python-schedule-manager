@@ -1,9 +1,11 @@
 """Runtime configuration, loaded from environment variables with .env fallback.
 
-Every name this service reads is ``<BRAND>_SCHEDULE_<FIELD>``.  Four groups:
+Every name this service reads is ``<BRAND>_SCHEDULE_<FIELD>``.  Five groups:
 
-* database connection — ``<BRAND>_SCHEDULE_DB_*``
+* database connection — ``<BRAND>_SCHEDULE_DB_*``, including the schema every
+  table lives in
 * identity system — ``<BRAND>_SCHEDULE_IDENTITY_*``, see :class:`IdentityConfig`
+* standalone sign-in — ``<BRAND>_SCHEDULE_LOGIN_*``, see :class:`LoginConfig`
 * bearer token for local callers — ``<BRAND>_SCHEDULE_TOKEN`` /
   ``<BRAND>_SCHEDULE_TOKEN_FILE``
 * remote server — ``<BRAND>_SCHEDULE_BIND_*``, ``<BRAND>_SCHEDULE_PUBLIC_URL``
@@ -24,6 +26,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache, lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -57,6 +60,13 @@ DB_FIELDS = (
     DB_USER_FIELD,
     DB_PASSWORD_FIELD,
 )
+
+#: The PostgreSQL schema this application owns.  Every table — the identity
+#: tables from :mod:`rhosocial.user` and this service's own ``sm_schedules`` —
+#: is created in it and every generated statement qualifies it.  The default is
+#: derived from :data:`APP_CODE`, not written as a literal, so a brand rename
+#: does not leave a stale schema name behind.
+DB_SCHEMA_FIELD = "DB_SCHEMA"
 
 TOKEN_FIELD = "TOKEN"
 TOKEN_FILE_FIELD = "TOKEN_FILE"
@@ -236,7 +246,24 @@ def get_db_config() -> PostgresConnectionConfig:
         database=names.required(DB_NAME_FIELD),
         username=names.required(DB_USER_FIELD),
         password=names.required(DB_PASSWORD_FIELD),
+        # The models resolve their schema through the backend, so one setting
+        # qualifies every statement the ORM builds as well as the DDL the
+        # named queries render.
+        default_schema=get_schema_name(),
     )
+
+
+def get_schema_name() -> str:
+    """The PostgreSQL schema this deployment owns.
+
+    A deployment may name another one (a shared database with several
+    services), but the default is this application's own code in lower case:
+    the schema is a property of the application, not of the host that happens
+    to run it.
+    """
+    _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
+    return (names.text(DB_SCHEMA_FIELD, APP_CODE.lower()) or "").strip()
 
 
 def get_token() -> str | None:
@@ -446,14 +473,17 @@ def get_server_config() -> ServerConfig:
 #: The two identity systems a deployment can select.
 #:
 #: ``local``
-#:     This service's own accounts and opaque tokens (``sm_users`` /
-#:     ``sm_api_tokens``).  The owner key of a row is a UUID minted here.
+#:     This service signs people in itself: accounts, profiles and password
+#:     credentials live in ``rhosocial.user`` (``users`` / ``user_infos`` /
+#:     ``password_auths``), and MCP/REST callers present an opaque token from
+#:     the library's ``local_tokens`` table.  The owner key of a row is the
+#:     local user id rendered as text.
 #: ``agentplane``
 #:     A central authorization server (Keycloak, through the agentplane
 #:     security kernel) issues short-lived JWTs; every service verifies them
 #:     locally against the issuer's cached JWKS.  The owner key of a row is the
-#:     token's ``sub``.  Nothing in ``sm_users`` /
-#:     ``sm_api_tokens`` is read on the request path.
+#:     token's ``sub``.  No local account table is read and no local sign-in
+#:     surface is constructed.
 IDENTITY_LOCAL = "local"
 IDENTITY_AGENTPLANE = "agentplane"
 IDENTITY_SYSTEMS = (IDENTITY_LOCAL, IDENTITY_AGENTPLANE)
@@ -585,5 +615,176 @@ def get_identity_config() -> IdentityConfig:
         resource=(
             (names.lookup(IDENTITY_RESOURCE_FIELD) or "").strip() or server.mcp_path
         ),
+    )
+
+
+# ── Standalone sign-in ───────────────────────────────────────────────────────
+
+#: The signed session cookie's name when the deployment names none.  Lower case
+#: because it travels in a browser, and a service-specific name because the
+#: cookie is host-only and several services of one site must not overwrite each
+#: other's sessions.
+DEFAULT_SESSION_COOKIE = "schedule_session"
+
+#: The double-submit CSRF cookie.  The shared identity plane uses one name, so a
+#: token minted by another surface of the same site is accepted here.
+DEFAULT_CSRF_COOKIE = "csrf_token"
+
+#: The reader's remembered language, read by the login surface.
+DEFAULT_LOCALE_COOKIE = "RHOSOCIAL_LOCALE"
+
+#: Lifetime of a signed session cookie, in seconds, unless the deployment says
+#: otherwise.
+DEFAULT_SESSION_TTL_SECONDS = 8 * 60 * 60
+
+#: The ``SameSite`` attribute of the session and CSRF cookies.
+DEFAULT_SAMESITE = "lax"
+
+LOGIN_SESSION_SECRET_FIELD = "LOGIN_SESSION_SECRET"
+LOGIN_SESSION_COOKIE_FIELD = "LOGIN_SESSION_COOKIE"
+LOGIN_SESSION_TTL_FIELD = "LOGIN_SESSION_TTL"
+LOGIN_SESSION_SECURE_FIELD = "LOGIN_SESSION_SECURE"
+LOGIN_SESSION_SAMESITE_FIELD = "LOGIN_SESSION_SAMESITE"
+LOGIN_CSRF_COOKIE_FIELD = "LOGIN_CSRF_COOKIE"
+LOCALE_COOKIE_FIELD = "LOCALE_COOKIE"
+
+LOGIN_FIELDS = (
+    LOGIN_SESSION_SECRET_FIELD,
+    LOGIN_SESSION_COOKIE_FIELD,
+    LOGIN_SESSION_TTL_FIELD,
+    LOGIN_SESSION_SECURE_FIELD,
+    LOGIN_SESSION_SAMESITE_FIELD,
+    LOGIN_CSRF_COOKIE_FIELD,
+    LOCALE_COOKIE_FIELD,
+)
+
+
+def _flag(raw: str | None, default: bool) -> bool:
+    """Read a boolean setting; anything unrecognised keeps the default."""
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass(frozen=True)
+class LoginConfig:
+    """The deployment values the standalone sign-in surface needs.
+
+    Every field is a deployment value: the host supplies them, the library
+    defaults none of them.  This dataclass is where this service reads them,
+    which is what keeps the configuration-shape rule satisfied — no cookie name,
+    secret or lifetime is compiled into the module that builds the surface.
+
+    ``secret`` signs the session cookie, ``cookie_name`` names it,
+    ``csrf_cookie_name`` is the double-submit partner, and ``locale_cookie_name``
+    remembers the reader's language.  The cookie is host-only (``domain`` stays
+    empty): the surface is served on this service's own origin.
+    """
+
+    secret: str
+    cookie_name: str
+    csrf_cookie_name: str
+    locale_cookie_name: str
+    ttl_seconds: int
+    secure: bool
+    samesite: str
+
+    def __post_init__(self) -> None:
+        if not self.secret:
+            raise DatabaseError(
+                f"Missing {_variable(LOGIN_SESSION_SECRET_FIELD)}: the standalone "
+                "sign-in surface signs its session cookie with it"
+            )
+        if not self.cookie_name:
+            raise DatabaseError(f"{_variable(LOGIN_SESSION_COOKIE_FIELD)} is empty")
+        if self.ttl_seconds <= 0:
+            raise DatabaseError(
+                f"{_variable(LOGIN_SESSION_TTL_FIELD)} must be a positive number "
+                "of seconds"
+            )
+        if self.samesite.lower() not in {"lax", "strict", "none"}:
+            raise DatabaseError(
+                f"{_variable(LOGIN_SESSION_SAMESITE_FIELD)}={self.samesite!r} is not "
+                "lax / strict / none"
+            )
+
+    def cookie(self) -> Any:
+        """The session cookie as the library's value object."""
+        from rhosocial.user.identity.web import LocalLoginCookie
+
+        return LocalLoginCookie(
+            name=self.cookie_name,
+            secure=self.secure,
+            samesite=self.samesite,
+            path="/",
+            max_age=self.ttl_seconds,
+        )
+
+    def csrf(self) -> Any:
+        """The double-submit CSRF configuration for the sign-in form."""
+        from rhosocial.user.identity.web import LocalLoginCsrf
+
+        return LocalLoginCsrf(
+            cookie_name=self.csrf_cookie_name,
+            form_field="csrf_token",
+            same_site=self.samesite,
+            secure=self.secure,
+        )
+
+    def locale(self) -> Any:
+        """Which catalogue to render, and the cookie that remembers it."""
+        from rhosocial.user.identity.web import LocalLoginLocale
+
+        return LocalLoginLocale(cookie_name=self.locale_cookie_name)
+
+    def session_verifier(self) -> Any:
+        """The cookie verifier every surface of this deployment must share."""
+        from rhosocial.user.identity.profile import AsyncUserInfo
+        from rhosocial.user.identity.session import (
+            AsyncLocalSessionVerifier,
+            AsyncUserAccountSource,
+        )
+
+        return AsyncLocalSessionVerifier(
+            self.secret,
+            AsyncUserAccountSource(status_model=AsyncUserInfo),
+        )
+
+
+def get_login_config() -> LoginConfig:
+    """Read the standalone sign-in settings.
+
+    Only a ``local`` deployment needs them: a console deployment constructs no
+    local identity, so it never calls this.  The session secret has no default —
+    a deployment that signs cookies with a value the code chose is a deployment
+    whose sessions anyone can forge.
+    """
+    _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
+    server = get_server_config()
+    secret = (names.lookup(LOGIN_SESSION_SECRET_FIELD) or "").strip()
+    if not secret:
+        raise DatabaseError(
+            f"Missing {names.branded(LOGIN_SESSION_SECRET_FIELD)}: it signs the "
+            "standalone session cookie. Generate one with "
+            "`python -c \"import secrets; print(secrets.token_urlsafe(48))\"` and "
+            "set it in the deployment's environment."
+        )
+    try:
+        ttl = int(names.text(LOGIN_SESSION_TTL_FIELD, str(DEFAULT_SESSION_TTL_SECONDS)))
+    except ValueError as exc:
+        raise DatabaseError(
+            f"Invalid {names.branded(LOGIN_SESSION_TTL_FIELD)}: {exc}"
+        ) from exc
+    return LoginConfig(
+        secret=secret,
+        cookie_name=names.text(LOGIN_SESSION_COOKIE_FIELD, DEFAULT_SESSION_COOKIE),
+        csrf_cookie_name=names.text(LOGIN_CSRF_COOKIE_FIELD, DEFAULT_CSRF_COOKIE),
+        locale_cookie_name=names.text(LOCALE_COOKIE_FIELD, DEFAULT_LOCALE_COOKIE),
+        ttl_seconds=ttl,
+        secure=_flag(
+            names.lookup(LOGIN_SESSION_SECURE_FIELD), server.scheme == "https"
+        ),
+        samesite=names.text(LOGIN_SESSION_SAMESITE_FIELD, DEFAULT_SAMESITE),
     )
 

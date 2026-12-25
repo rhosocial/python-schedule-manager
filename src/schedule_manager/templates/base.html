@@ -1,0 +1,52 @@
+{# src/schedule_manager/templates/base.html #}
+{#
+  The host shell the library's login page extends.
+
+  It supplies what the surface deliberately does not own: the shared design
+  system's stylesheets (served by this process, so the page renders on an
+  isolated network), the top bar and the language switcher.  The document
+  direction is the locale the surface resolved, so Arabic renders right to
+  left without a second template.
+
+  The switch is a plain GET form: no inline script, which keeps the page
+  usable under a CSP that allows script-src 'self' and nothing else.
+#}
+<!doctype html>
+<html lang="{{ locale|replace('_', '-') }}" dir="{{ direction or 'ltr' }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ title }}{% endblock %} · schedule manager</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/webui/tokens.css">
+  <link rel="stylesheet" href="/static/webui/base.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar__inner">
+      <a class="brand" href="/">
+        <span class="brand__mark" aria-hidden="true">s</span>
+        <span class="brand__name">schedule <span>manager</span></span>
+      </a>
+      <form class="locale-switch" method="get" action="/locale">
+        <label class="locale-switch__label" for="locale-tag">Language</label>
+        <select class="locale-switch__select" id="locale-tag" name="tag">
+          {% for code, label in [('en', 'English'), ('zh_CN', '中文（简体）'),
+                                 ('ar', 'العربية'), ('fr', 'Français'),
+                                 ('ru', 'Русский'), ('es', 'Español')] %}
+          <option value="{{ code }}" lang="{{ code }}"{% if code == locale %} selected{% endif %}>{{ label }}</option>
+          {% endfor %}
+        </select>
+        <input type="hidden" name="next" value="{{ login_action }}">
+        <button class="button" type="submit">Go</button>
+      </form>
+    </div>
+  </header>
+  <main id="main" class="container">
+    <div class="page-head">
+      <div><h1>{{ title }}</h1></div>
+    </div>
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>

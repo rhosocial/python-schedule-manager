@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import ClassVar, List, Optional
+from typing import ClassVar
 
 from dateutil.rrule import rrulestr
 from dateutil.tz import tzutc
 from pydantic import Field, field_validator, model_validator
-
 from rhosocial.activerecord.base.field_proxy import FieldProxy
 from rhosocial.activerecord.field.soft_delete import DefaultAsyncSoftDeleteMixin
 from rhosocial.activerecord.field.timestamp import DefaultTimestampMixin
@@ -55,36 +54,36 @@ class Schedule(
 
     c: ClassVar[FieldProxy] = FieldProxy()
 
-    id: Optional[int] = None
+    id: int | None = None
     #: Placeholder only — ``UserOwnedMixin.prepare_save_data`` overwrites it on
     #: every write, so the value a caller supplies is never what gets stored.
     #: A text key: the token's ``sub`` in ``agentplane`` mode, the
-    #: ``sm_users.id`` UUID in ``local`` mode.
+    #: ``rhosocial.user`` local user id rendered as text in ``local`` mode.
     user_id: str = ""
     title: str = ""
-    description: Optional[str] = None
+    description: str | None = None
     status: str = "pending"
     priority: int = 3
-    start_time: Optional[datetime] = None
-    due_time: Optional[datetime] = None
-    completed_at: Optional[datetime] = None
-    location: Optional[str] = None
-    tags: Optional[list] = Field(default_factory=list)
-    rrule: Optional[str] = None
-    rdate: Optional[list] = Field(default_factory=list)
-    exdate: Optional[list] = Field(default_factory=list)
+    start_time: datetime | None = None
+    due_time: datetime | None = None
+    completed_at: datetime | None = None
+    location: str | None = None
+    tags: list | None = Field(default_factory=list)
+    rrule: str | None = None
+    rdate: list | None = Field(default_factory=list)
+    exdate: list | None = Field(default_factory=list)
     #: iCalendar interoperability (RFC 5545).  ``uid`` is the VEVENT identity;
     #: ``timezone`` is a TZID used for display, ``all_day`` and ``floating``
     #: record the two time forms that carry no absolute instant.  The JSONB
     #: columns hold the properties this model has no first-class column for:
     #: ``organizer`` is an object, ``attendees`` and ``alarms`` are lists.
-    uid: Optional[str] = None
-    timezone: Optional[str] = None
+    uid: str | None = None
+    timezone: str | None = None
     all_day: bool = False
     floating: bool = False
-    organizer: Optional[dict] = None
-    attendees: Optional[list] = Field(default_factory=list)
-    alarms: Optional[list] = Field(default_factory=list)
+    organizer: dict | None = None
+    attendees: list | None = Field(default_factory=list)
+    alarms: list | None = Field(default_factory=list)
 
     @field_validator("title")
     @classmethod
@@ -109,7 +108,7 @@ class Schedule(
 
     @field_validator("rrule")
     @classmethod
-    def valid_rrule(cls, v: Optional[str]) -> Optional[str]:
+    def valid_rrule(cls, v: str | None) -> str | None:
         if v is None:
             return v
         try:
@@ -120,7 +119,7 @@ class Schedule(
 
     @field_validator("uid")
     @classmethod
-    def normalize_uid(cls, v: Optional[str]) -> Optional[str]:
+    def normalize_uid(cls, v: str | None) -> str | None:
         if v is None:
             return None
         cleaned = v.strip()
@@ -128,7 +127,7 @@ class Schedule(
 
     @field_validator("timezone")
     @classmethod
-    def valid_timezone(cls, v: Optional[str]) -> Optional[str]:
+    def valid_timezone(cls, v: str | None) -> str | None:
         if v is None:
             return None
         cleaned = v.strip()
@@ -140,7 +139,7 @@ class Schedule(
 
     @field_validator("organizer")
     @classmethod
-    def valid_organizer(cls, v: Optional[dict]) -> Optional[dict]:
+    def valid_organizer(cls, v: dict | None) -> dict | None:
         if v is None:
             return None
         if not isinstance(v, dict) or not str(v.get("uri") or "").strip():
@@ -149,7 +148,7 @@ class Schedule(
 
     @field_validator("attendees")
     @classmethod
-    def valid_attendees(cls, v: Optional[list]) -> Optional[list]:
+    def valid_attendees(cls, v: list | None) -> list | None:
         for item in v or []:
             if not isinstance(item, dict) or not str(item.get("uri") or "").strip():
                 raise ValueError("each attendee must be an object with a non-empty 'uri'")
@@ -157,7 +156,7 @@ class Schedule(
 
     @field_validator("alarms")
     @classmethod
-    def valid_alarms(cls, v: Optional[list]) -> Optional[list]:
+    def valid_alarms(cls, v: list | None) -> list | None:
         for item in v or []:
             if (
                 not isinstance(item, dict)
@@ -168,13 +167,13 @@ class Schedule(
         return v
 
     @model_validator(mode="after")
-    def validate_time_form(self) -> "Schedule":
+    def validate_time_form(self) -> Schedule:
         if self.all_day and self.floating:
             raise ValueError("all_day and floating cannot both be set")
         return self
 
     @model_validator(mode="after")
-    def validate_timing(self) -> "Schedule":
+    def validate_timing(self) -> Schedule:
         if self.start_time and self.due_time and self.start_time > self.due_time:
             raise ValueError("start_time must be before due_time")
         return self
@@ -197,7 +196,7 @@ class Schedule(
         due = self.due_time if self.due_time.tzinfo else self.due_time.replace(tzinfo=tzutc())
         return due < now
 
-    def next_occurrence(self, from_dt: Optional[datetime] = None) -> Optional[datetime]:
+    def next_occurrence(self, from_dt: datetime | None = None) -> datetime | None:
         if self.rrule is None:
             return None
         if from_dt is None:
@@ -218,7 +217,7 @@ class Schedule(
         keyword: str,
         page: int = 1,
         page_size: int = 20,
-    ) -> tuple[List["Schedule"], bool]:
+    ) -> tuple[list[Schedule], bool]:
         """Search the caller's schedules, newest update first.
 
         Returns ``(items, has_more)`` rather than a bare list.  A limit without
@@ -250,12 +249,12 @@ class Schedule(
         cls,
         page: int = 1,
         page_size: int = 20,
-        status: Optional[str] = None,
-        priority: Optional[int] = None,
-        keyword: Optional[str] = None,
+        status: str | None = None,
+        priority: int | None = None,
+        keyword: str | None = None,
         sort_by: str = "due_time",
         sort_order: str = "asc",
-    ) -> tuple[List["Schedule"], int, int, int]:
+    ) -> tuple[list[Schedule], int, int, int]:
         q = cls.query()
 
         if status is not None:
@@ -280,7 +279,7 @@ class Schedule(
         return items, total, page, page_size
 
     @classmethod
-    async def overdue(cls) -> List["Schedule"]:
+    async def overdue(cls) -> list[Schedule]:
         now = datetime.now(tzutc())
         results = await (
             cls.query()

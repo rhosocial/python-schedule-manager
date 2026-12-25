@@ -15,9 +15,10 @@ would collide.
 The answer is ``AsyncBackendPool``. ``pool.connection()`` acquires a backend for
 the current task and publishes it on a ContextVar, and ``Model.backend()``
 resolves that ContextVar *before* falling back to ``__backend__``
-(``base/base.py:806-822``). So inside the context every model — ``Schedule``,
-``User``, ``ApiToken`` — resolves to the same connection, different tasks get
-different connections, and the whole scope is released on exit.
+(``base/base.py:806-822``). So inside the context every model — ``Schedule``
+and the ``rhosocial.user`` identity rows — resolves to the same connection,
+different tasks get different connections, and the whole scope is released on
+exit.
 
 ``Model.__backend__`` is still populated as the fallback for code that runs
 outside any pool context (``setup_db``, mostly).
@@ -34,11 +35,20 @@ from rhosocial.activerecord.connection.pool import AsyncBackendPool, PoolConfig
 from rhosocial.activerecord.connection.pool import (
     get_current_async_pool as _current_pool,
 )
+from rhosocial.user.identity.models import AsyncUser
+from rhosocial.user.identity.password import AsyncPasswordAuth
+from rhosocial.user.identity.profile import AsyncUserInfo
+from rhosocial.user.identity.token import AsyncLocalToken
 
 from .config import PoolConfigValues, get_db_config, get_pool_config
-from .models import ApiToken, ApiTokenScope, Schedule, User
+from .models import Schedule
 
-MODELS = (Schedule, User, ApiToken, ApiTokenScope)
+#: The model classes every connection scope binds.  ``Schedule`` is this
+#: service's own row; the identity rows are :mod:`rhosocial.user`'s and are
+#: bound here so a query on either side of the same request sees one
+#: connection (a token lookup and an ownership check must agree on what is
+#: committed).
+MODELS = (Schedule, AsyncUser, AsyncUserInfo, AsyncPasswordAuth, AsyncLocalToken)
 
 async def create_pool(
     config: PostgresConnectionConfig | None = None,

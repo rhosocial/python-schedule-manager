@@ -10,15 +10,14 @@ resolves, in order:
    because the CLI has no HTTP request and therefore no SDK authentication
    layer.
 
-Both paths carry an already-verified :class:`~rhosocial.agentplane.security.
-Principal` for the duration of one call.  It is a per-invocation hand-off, not
-session state.
+Both paths carry an already-verified principal for the duration of one call.
+It is a per-invocation hand-off, not session state.
 
 **The identity is a text key, and it is the row owner.**  In ``agentplane``
-mode it is the token's ``sub``; in ``local`` mode it is the UUID minted for the
-``sm_users`` row.  Both land in the same ``sm_schedules.user_id`` column, so
-there is no projection table mapping one onto the other — the key a token
-carries *is* the key the row is filed under.
+(console) mode it is the token's ``sub``; in ``local`` (standalone) mode it is
+``rhosocial.user``'s local user id rendered as text.  Both land in the same
+``sm_schedules.user_id`` column, so there is no projection table mapping one
+onto the other — the key a token carries *is* the key the row is filed under.
 
 This module deliberately imports no model, so that ``models`` may depend on it
 without creating a cycle.
@@ -27,20 +26,25 @@ without creating a cycle.
 from __future__ import annotations
 
 from contextvars import ContextVar, Token
+from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
-from rhosocial.agentplane.security import Principal
 
 from .errors import Unauthenticated
 
-_cli_principal: ContextVar[Principal | None] = ContextVar(
+_cli_principal: ContextVar[Any | None] = ContextVar(
     "schedule_cli_principal", default=None
 )
 _cli_token: ContextVar[str | None] = ContextVar("schedule_cli_token", default=None)
 
 
-def set_cli_principal(principal: Principal, token: str) -> tuple[Token, Token]:
+def set_cli_principal(principal: Any, token: str) -> tuple[Token, Token]:
     """Bind the verified ``principal`` and the ``token`` it came from.
+
+    Either identity system's principal is accepted: agentplane's ``Principal``
+    and ``rhosocial.user``'s ``LocalTokenPrincipal`` carry the same attribute
+    names (``subject`` / ``scopes`` / ``claims`` / ``client_id`` / ``expires_at``),
+    which is exactly why the CLI can be written once.
 
     The token is kept so that ``whoami`` can report the scopes actually granted
     to it rather than the full vocabulary.
@@ -55,7 +59,7 @@ def reset_cli_identity(tokens: tuple[Token, Token]) -> None:
     _cli_token.reset(token_reset)
 
 
-def current_cli_principal() -> Principal | None:
+def current_cli_principal() -> Any | None:
     """Return the principal this CLI process authenticated as, if any."""
     return _cli_principal.get()
 
@@ -76,9 +80,18 @@ def current_user_id() -> str:
         return str(token.subject)
     principal = _cli_principal.get()
     if principal is not None and principal.subject:
-        return principal.subject
+        return str(principal.subject)
     raise Unauthenticated(
         "no verified identity in this context. Pass a token with "
-        "--token / SCHEDULE_TOKEN, or send 'Authorization: Bearer <token>' "
-        "on a remote MCP request."
+        "--token / RHOSOCIAL_SCHEDULE_TOKEN, or send "
+        "'Authorization: Bearer <token>' on a remote MCP request."
     )
+
+
+__all__ = [
+    "current_cli_principal",
+    "current_cli_token",
+    "current_user_id",
+    "reset_cli_identity",
+    "set_cli_principal",
+]

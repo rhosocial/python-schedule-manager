@@ -18,20 +18,29 @@
 HTTP 请求
   Authorization: Bearer <token>
       → 凭证源（部署时按 RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM 选定一次）
-          local:      ApiTokenCredentialSource → User.resolve_token()  ← 查库 + 校验（每次请求一次）
-          agentplane: AgentplaneCredentialSource → JwtTokenVerifier   ← 本地 JWKS 验签；不读账号表、不回源发行者
+          local:      rhosocial.user 的 AsyncLocalTokenVerifier  ← 查 local_tokens + user_infos（每次请求一次）
+          agentplane: JwtTokenVerifier                          ← 本地 JWKS 验签；不读本地账号、不回源发行者
       → 写 auth_context_var（SDK 挂载的 AuthContextMiddleware）
   → 工具执行
-      → Schedule.query() → current_user_id() → WHERE user_id = <sub 或本地 UUID>   ← 零解析
+      → Schedule.query() → current_user_id() → WHERE user_id = <sub 或本地用户 id 的文本形式>   ← 零解析
 ```
 
 **身份体系在部署时选定一次**：`RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM=local|agentplane`。
-`local` 用本服务自己的账号与不透明令牌（`sm_users` / `sm_api_tokens`）；`agentplane`
-用中心 OIDC 发行者（Keycloak）签发的短期 JWT，在本地按缓存的 JWKS 校验签名、`iss`、
-`aud`、`exp`，请求路径不读账号表、也不回源发行者。两种模式下 `user_id` 都是同一种
-不透明**文本**键——`agentplane` 是令牌的 `sub`，`local` 是本地生成的 UUID——所以
-不需要 `sub` → 本地行的投影表。`whoami` 报的是这个键：`local` 模式读本服务的
-`sm_users` 行拿 username，`agentplane` 模式没有本地目录行，username 为 `null`。
+
+- `local`（直属部署）自己认人：账户、资料与口令都是 **`rhosocial.user`** 的行
+  （`users` / `user_infos` / `password_auths`），MCP 调用者出示库的
+  `local_tokens` 里的不透明令牌（库里只有 SHA-256 摘要）。浏览器还可以在本服务
+  自己的 origin 上登录——`/auth/login` 是库自带的登录面，签发 host-only 的签名
+  会话 cookie，六种工作语言、阿拉伯语 RTL。
+- `agentplane`（控制面）用中心 OIDC 发行者（Keycloak）签发的短期 JWT，在本地按
+  缓存的 JWKS 校验签名、`iss`、`aud`、`exp`，请求路径不读本地账号表、也不回源
+  发行者。**这一模式不构造任何本地身份**：没有登录面、没有口令校验、没有本地
+  令牌校验器，`user` / `token` 管理命令直接拒绝。
+
+两种模式下 `sm_schedules.user_id` 都是同一种不透明**文本**键——`agentplane` 是
+令牌的 `sub`，`local` 是本地用户 id 的文本形式——所以不需要投影表。`whoami` 报的
+就是这个键：`local` 读本部署的 `user_infos` 行拿 username，`agentplane` 没有本地
+目录行，username 为 `null`。
 
 三条强制点，覆盖全部读写路径：
 
@@ -73,7 +82,11 @@ cp .env.example .env
 | 变量 | 说明 |
 |---|---|
 | `RHOSOCIAL_SCHEDULE_DB_HOST` / `_PORT` / `_NAME` / `_USER` / `_PASSWORD` | 数据库连接 |
-| `RHOSOCIAL_SCHEDULE_TOKEN` | 本地调用者的 Bearer 令牌（明文仅此一份，库里只存哈希） |
+| `RHOSOCIAL_SCHEDULE_DB_SCHEMA` | 本应用拥有的 PostgreSQL schema，默认 `schedule` |
+| `RHOSOCIAL_SCHEDULE_LOGIN_SESSION_SECRET` | **local 模式必填**：签名会话 cookie 的密钥，无默认值 |
+| `RHOSOCIAL_SCHEDULE_LOGIN_SESSION_COOKIE` / `_CSRF_COOKIE` / `_LOCALE_COOKIE` | 会话 / CSRF / 语言 cookie 名，默认随共享身份面一致 |
+| `RHOSOCIAL_SCHEDULE_LOGIN_SESSION_TTL` / `_SECURE` / `_SAMESITE` | 会话 cookie 的时长（默认 8 小时）、`Secure`（默认随 PUBLIC_URL 的 scheme）、`SameSite` |
+| `RHOSOCIAL_SCHEDULE_TOKEN` | 本地调用者的 Bearer 令牌（明文仅此一份，库里只存摘要） |
 | `RHOSOCIAL_SCHEDULE_TOKEN_FILE` | 令牌文件路径，**优先于** `RHOSOCIAL_SCHEDULE_TOKEN`；可 `chmod 600` |
 | `RHOSOCIAL_SCHEDULE_BIND_HOST` / `_BIND_PORT` | 远程服务监听地址，默认 `127.0.0.1:8000` |
 | `RHOSOCIAL_SCHEDULE_PUBLIC_URL` | 对外可达 URL，即 OAuth 资源标识；非本地必须 HTTPS |
@@ -87,32 +100,38 @@ cp .env.example .env
 ### 初始化与开户
 
 ```bash
-schedule-manager-setup-db      # 建表 + 建索引（后端 CLI 应用命名迁移）
-schedule-manager user open --username alice --label laptop
+schedule-manager-setup-db      # 建 schema + 表 + 索引（后端 CLI 应用命名迁移）
+schedule-manager user create --username alice --password '...'
+schedule-manager token issue --user 1 --expires 7d
 ```
 
-`user open` 会打印一次明文令牌。之后库里只保留 SHA-256 摘要，**无法恢复**。
+`user create` 建立 `rhosocial.user` 的账户行与口令；`token issue` 打印一次明文令牌，
+之后库里只保留 SHA-256 摘要，**无法恢复**。浏览器打开 `PUBLIC_URL` 会跳到
+`/auth/login`，用同一组用户名与口令登录。
 
 > 所有语句都是 `IF NOT EXISTS`。**本项目不做数据库迁移** —— DDL 即 schema，
 > 携带旧结构的库不会被就地升级。
 
 ## 数据模型
 
-所有表都带 `sm_` 前缀：库可能与其它服务共用，`users` / `schedules` 这种名字别人也会用。
-表名只在 model 上声明一次（`table_name()`），`schema/` 用 `Model.table_name()` 读回来而不是
-再抄一份字符串，索引名也由表名派生——PostgreSQL 的索引全在一个命名空间里，索引名撞车会
-让整个 预置迁移 挂掉。
+**身份表归 `rhosocial.user`，不归本服务**：`users`、`user_infos`、`password_auths`、
+`local_tokens` 由库的命名查询建出，本服务的 `schema/queries.py` 只负责带上
+`schema=` 并把它们排在正确顺序上。这样列定义只有一份，库加列时本服务不会漏。
+
+本服务自己的表只有 `sm_schedules`。所有表都在本应用的 schema（默认 `schedule`）里，
+生成语句与 DDL 都限定该 schema，外键因此是
+`REFERENCES "schedule"."users"("id")`，不依赖连接的 `search_path`。
 
 | 表 | 关键列 | 说明 |
 |---|---|---|
-| `sm_users` | `username` 唯一、`is_active` | 账户。销户是停用不是删除，历史归属必须可追溯 |
-| `sm_api_tokens` | `token_hash` 唯一、`revoked_at`、`expires_at` | `user_id` → `sm_users` `ON DELETE RESTRICT` |
-| `sm_api_token_scopes` | 复合主键 `(api_token_id, scope)` | 一行一个 scope；`ON DELETE CASCADE`（子集合无独立含义） |
-| `sm_schedules` | `user_id` | 不透明文本键（`sub` 或本地 UUID），**不**指向 `sm_users`：`agentplane` 模式下本服务没有该用户的账号行；其余字段同旧版 |
+| `users` | `session_epoch` | 身份行；改口令/停用会 bump epoch，旧会话立即失效 |
+| `user_infos` | `username` 唯一、`status` | 登录名与状态；`active` / `disabled` |
+| `password_auths` | `secret_hash` | scrypt 口令（历史行保留，轮换只加行） |
+| `local_tokens` | `token_hash` 唯一、`scopes`、`revoked_at`、`expires_at` | 不透明 MCP 令牌；`user_id` → `users` `ON DELETE CASCADE` |
+| `sm_schedules` | `user_id` | 不透明文本键（`sub` 或本地用户 id 的文本），**不**指向 `users`：`agentplane` 模式下本服务没有该用户的账号行，`local` 下键是文本而 `users.id` 是整数；其余字段同旧版 |
 
-`ON DELETE` 语义按关系性质区分：`sm_api_tokens` 指向 `sm_users` 用 `RESTRICT`
-（承载独立数据，不能连带清空）；`sm_api_token_scopes` 指向 `sm_api_tokens`
-用 `CASCADE`（子集合，令牌没了就是垃圾）。`sm_schedules.user_id` 刻意不建外键——
+`local` 模式下的销户是停用（`user_infos.status=disabled`）+ bump epoch + 吊销全部
+令牌，行本身保留，历史归属仍可追溯。`sm_schedules.user_id` 刻意不建外键——
 它承载的可能是本服务根本没有行的外部身份，外键会直接拒绝写入而不是如实记录归属。
 
 **scope 是封闭词表**：`schedule.schedules:read`、`schedule.schedules:write`。命名空间是
@@ -124,17 +143,21 @@ schedule-manager user open --username alice --label laptop
 ## 令牌设计
 
 ```
-生成:  sm_<32 bytes urlsafe>          仅签发时出现一次
-存库:  sha256(token).hexdigest()       CHAR(64) UNIQUE
+生成:  32 bytes urlsafe（rhosocial.user 的 LocalTokenDigest.mint）  仅签发时出现一次
+存库:  sha256(token).hexdigest()       VARCHAR(64) UNIQUE
 ```
 
-- **存哈希不存明文**。这是公共服务，库被读就等于全部凭据泄露。
+- **存摘要不存明文**。这是公共服务，库被读就等于全部凭据泄露。表是
+  `rhosocial.user` 的 `local_tokens`，本服务不另建一张。
 - **用 SHA-256 而非 bcrypt/argon2**：令牌是 256 位高熵随机串，不是低熵口令，
-  没有抗暴力破解需求，无需故意拖慢。查找走唯一索引，连常量时间比较都不需要。
+  没有抗暴力破解需求，无需故意拖慢。查找走唯一索引。
 - **不透明而非 JWT（仅 `local` 模式）**：本地签发的令牌天然没有 `aud` 混淆（为别的
-  服务签发的令牌调不了本服务），吊销即时生效。`agentplane` 模式反过来改用中心发行者
-  签发的短期 JWT：本地按缓存 JWKS 验签（只接受非对称算法，`aud` 逐字相等），请求路径
-  不读账号表、也不回源发行者；吊销由令牌的短有效期承担。
+  服务签发的令牌调不了本服务），吊销即时生效（`revoked_at`），停用账户立即拒绝。
+  浏览器会话是另一条路径：库的签名 cookie（HMAC，host-only、`HttpOnly`、
+  `SameSite=Lax`），每次校验都重读 `users.session_epoch` 与 `user_infos.status`。
+  `agentplane` 模式反过来改用中心发行者签发的短期 JWT：本地按缓存 JWKS 验签（只接受
+  非对称算法，`aud` 逐字相等），请求路径不读本地账号表、也不回源发行者；吊销由令牌的
+  短有效期承担。
 
 ## MCP Server
 
@@ -190,8 +213,8 @@ scope 按**单个工具**判定，而不是全局：
 
 所有工具参数均为命名参数，返回 JSON 字典。
 
-**没有任何工具可以跨用户枚举。** `User` / `ApiToken` 出于管理需要不是用户隔离
-模型，把它们做成工具等于开放全量用户转储。
+**没有任何工具可以跨用户枚举。** `LocalAccounts`（账户与令牌的管理层）出于管理需要
+可以跨用户读，把它做成工具等于开放全量用户转储。
 
 ### 接入 opencode
 
@@ -207,7 +230,7 @@ scope 按**单个工具**判定，而不是全局：
       "enabled": true,
       "oauth": false,
       "timeout": 60000,
-      "headers": { "Authorization": "Bearer sm_xxx" }
+      "headers": { "Authorization": "Bearer <token>" }
     }
   }
 }
@@ -295,7 +318,8 @@ liveness 失败意味着重启容器，所以它不碰数据库：数据库故�
 ```bash
 bash docker/build-wheels.sh       # 把两个 ORM wheel 放进 wheels/（首次必做）
 docker compose up -d --build
-docker compose run --rm app schedule-manager user open --username alice
+docker compose run --rm app schedule-manager user create --username alice --password '...'
+docker compose run --rm app schedule-manager token issue --user 1 --expires 7d
 ```
 
 `build-wheels.sh` 存在的原因：PyPI 上的 `rhosocial-activerecord` 是 **dev29**、
@@ -332,7 +356,7 @@ setuptools 扫包要几分钟，在原生文件系统上是几秒。
 ## CLI
 
 ```bash
-export RHOSOCIAL_SCHEDULE_TOKEN=sm_xxx
+export RHOSOCIAL_SCHEDULE_TOKEN=<token>
 schedule-manager whoami
 schedule-manager create --title '团队站会' --priority 3
 schedule-manager list --status pending --sort-by priority
@@ -371,11 +395,17 @@ CLI 与远程 MCP 接受**同一种凭据**，所以一个令牌两边都能用�
 
 | 命令 | 说明 |
 |---|---|
-| `user open --username X [--scope ...] [--label ...]` | 开户并签发首个令牌（明文打印一次） |
-| `user close --id N` | 停用账户并吊销其全部令牌；日程保留但不可达 |
-| `token issue --id N [--scope ...] [--label ...]` | 追加令牌 |
-| `token revoke --token-id N` | 吊销令牌 |
-| `token list [--id N]` | 列出令牌，只显示摘要前 8 位，**永不显示令牌本身** |
+| `user create --username X --password P [--email E] [--display-name D]` | 建立账户 + 口令（写 `rhosocial.user` 的 `users` / `user_infos` / `password_auths`） |
+| `user list` / `user show --id N` | 列出 / 查看账户，**永不打印凭据** |
+| `user deactivate --id N` | 停用账户、bump 会话 epoch 并吊销其全部令牌；日程保留但不可达 |
+| `user activate --id N` | 重新启用登录 |
+| `user set-password --id N --password P` | 轮换口令；旧会话 cookie 立即失效 |
+| `token issue --user N [--scope ...] [--expires 7d]` | 签发不透明令牌（明文打印一次） |
+| `token revoke --token-id N` / `--token <raw>` | 吊销令牌（写 `revoked_at`，不删行） |
+| `token list [--user N]` | 列出令牌，只显示摘要前 8 位，**永不显示令牌本身** |
+
+管理命令不需要令牌，只有 `local` 模式可用：它们按本地访问授权（能跑进程的人本来就
+拿着数据库凭据），`agentplane` 模式下账户与令牌来自中心身份系统，命令直接拒绝。
 
 ### 退出码
 

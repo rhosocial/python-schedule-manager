@@ -17,18 +17,24 @@ pytest tests/ -v --cov=schedule_manager
 
 | File | Needs a database | Covers |
 |---|---|---|
-| `test_offline.py` | no | identity context, generated SQL, DDL, validation, server config |
-| `test_identity_modes.py` | no | identity-system switch, source selection, console PRM/manifest |
+| `test_offline.py` | no | identity context, generated SQL, scope vocabulary, DDL order, validation, server config |
+| `test_local_identity.py` | no | standalone flow on an in-memory SQLite test backend: sign-in → session cookie → token → real MCP `tools/call`, refusals, schema qualification, owner key |
+| `test_identity_modes.py` | no | identity-system switch, source selection, console PRM/manifest, "console constructs no local identity" |
 | `test_scopes.py` | no | the composed app: 401, per-tool 403, discovery, probes, body cap |
 | `test_live.py` | yes | accounts, credentials, CRUD, queries, the isolation matrix |
-| `test_cli.py` | yes | real subprocess: envelope, exit codes, cross-user refusal |
+| `test_cli.py` | yes | real subprocess: envelope, exit codes, cross-user refusal, management commands |
+
+`test_local_identity.py` uses SQLite **only as an offline test backend**: it lets
+the library's real password, session and token code run without a network.
+PostgreSQL remains the only supported deployment backend.
 
 ## Test Database
 
 Tests require a PostgreSQL database. Connection settings are loaded from the
 `.env` file at the project root (git-ignored). Copy `.env.example` to `.env` and
 fill in your local values. `conftest.db_config` **skips** the live suites when
-the host is unreachable, so the two offline files still run anywhere.
+the configuration is missing or the host is unreachable, so the offline files
+still run anywhere.
 
 ## Test Patterns
 

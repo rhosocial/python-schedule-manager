@@ -5,38 +5,46 @@ Every statement this service needs is one plain function here: it takes the
 PostgreSQL dialect and returns the typed DDL statement built on that dialect,
 so it is executable by name through the backend CLI::
 
-    python -m rhosocial.activerecord.backend.impl.postgres named-expression \
-        schedule_manager.schema.queries --list
+    python -m rhosocial.activerecord.backend.impl.postgres named-migration \
+        schedule_manager.schema.migrations.CreateSchema
 
 These functions are the only place the schema is written down.
 ``schema/__init__`` orders them, ``schema/migrations.py`` applies them, and the
 offline tests render the same objects, so a column cannot be added here and
 missing from one of the other two.
 
-Everything is ``IF NOT EXISTS``.  There is no migration path: the DDL is the
-schema, and a database carrying an older shape is not something this project
-upgrades in place.
+**The identity tables are not defined here.**  ``users``, ``user_infos``,
+``password_auths`` and ``local_tokens`` belong to :mod:`rhosocial.user`, which
+publishes their definitions as its own named queries
+(:mod:`rhosocial.user.ddl.queries`).  Each function below delegates to that
+library, passing the deployment's schema so the table names **and the tables
+their foreign keys reference** are qualified together.  Repeating the column
+list here would be a second definition that drifts the first time the library
+adds a column.
+
+Everything is ``IF NOT EXISTS`` and there is no migration history: the DDL is
+the schema, and a database carrying an older shape is not something this
+project upgrades in place.
 
 Order matters: foreign keys are declared inline, so a referenced table has to
 exist before the one pointing at it.  ``CREATE_STATEMENTS`` and
-``DROP_STATEMENTS`` below are that order, and the reverse of it.
+``DROP_STATEMENTS`` below are that order and the reverse of it.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from rhosocial.activerecord.backend.expression import (
+from rhosocial.activerecord.backend.expression.objects import Schema
+from rhosocial.activerecord.backend.expression.statements import (
     CreateIndexStatement,
+    CreateSchemaStatement,
     CreateTableStatement,
+    DropSchemaStatement,
     DropTableStatement,
-    TableConstraint,
-    TablePrimaryKeyConstraint,
 )
-from rhosocial.activerecord.backend.expression.statements import ReferentialAction
 from rhosocial.activerecord.backend.expression.types import (
     BooleanType,
-    CharType,
     IntegerType,
     JsonBType,
     TextType,
@@ -46,156 +54,180 @@ from rhosocial.activerecord.backend.expression.types import (
 from rhosocial.activerecord.backend.impl.postgres.expression.types import (
     PostgresSerialType,
 )
+from rhosocial.user.ddl import queries as user_ddl
+from rhosocial.user.identity.models import AsyncUser
+from rhosocial.user.identity.password import AsyncPasswordAuth
+from rhosocial.user.identity.profile import AsyncUserInfo
+from rhosocial.user.identity.token import AsyncLocalToken
 
-from ..models import ApiToken, ApiTokenScope, Schedule, User
+from ..config import get_schema_name
+from ..models import Schedule
 from ._column import ColumnClauses, StatementClauses
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from rhosocial.activerecord.backend.expression.bases import SQLDialectBase
 
-#: Read off the models rather than repeated here.  A table name that exists in
-#: two places is a rename waiting to be half-applied, and the model is what
-#: every query is rendered against, so the model is the authoritative side.
-USERS_TABLE = User.table_name()
-TOKENS_TABLE = ApiToken.table_name()
-SCOPES_TABLE = ApiTokenScope.table_name()
+#: Read off the owning model rather than repeated here.  A table name that
+#: exists in two places is a rename waiting to be half-applied, and the model is
+#: what every query is rendered against, so the model is the authoritative side.
+USERS_TABLE = AsyncUser.table_name()
+USER_INFOS_TABLE = AsyncUserInfo.table_name()
+PASSWORD_AUTHS_TABLE = AsyncPasswordAuth.table_name()
+LOCAL_TOKENS_TABLE = AsyncLocalToken.table_name()
 SCHEDULES_TABLE = Schedule.table_name()
 
-#: Width of every owner-key column (``sm_users.id``, ``sm_api_tokens.user_id``,
-#: ``sm_schedules.user_id``).  One constant, because the three must agree or a
-#: foreign key would compare values the other column cannot hold.  64 leaves
-#: room for a UUID (36) and for an issuer that names its subjects more
-#: verbosely than Keycloak does.
+#: Index names the library declares on the identity models.  They are read back
+#: by its named query, which refuses a name the model does not declare, so a
+#: rename in the library fails here instead of silently creating nothing.
+USER_INFOS_STATUS_INDEX = "idx_user_infos_status"
+LOCAL_TOKENS_USER_INDEX = "idx_local_tokens_user"
+
+#: The identity tables, in the order their foreign keys require.
+IDENTITY_TABLES = (
+    USERS_TABLE,
+    USER_INFOS_TABLE,
+    PASSWORD_AUTHS_TABLE,
+    LOCAL_TOKENS_TABLE,
+)
+
+#: Width of ``sm_schedules.user_id``.  A console ``sub`` and a local user id
+#: rendered as text share this one column type; 64 leaves room for a UUID (36)
+#: and for an issuer that names its subjects more verbosely than Keycloak does.
 OWNER_KEY_LENGTH = 64
 
 
-def create_users_table(dialect: "SQLDialectBase") -> CreateTableStatement:
-    """``CREATE TABLE IF NOT EXISTS sm_users``.
+class SchemaQualification:
+    """Resolve the schema one statement is qualified by.
 
-    ``id`` is ``VARCHAR(64)``, not a serial: the same text key is what every
-    user-scoped column holds, so a Keycloak ``sub`` (36 characters) and a
-    locally minted UUID share one column type across both identity systems.
-    ``username`` is ``UNIQUE`` because a token resolves to an account through
-    it, and two accounts sharing a handle would make ``resolve_token``
-    ambiguous.  The constraint is emitted anonymously: PostgreSQL names it from
-    the table, which is what keeps it unique when this database hosts another
-    service's tables.
+    A caller that names a schema (a test rendering an unqualified variant, or a
+    migration run by the backend CLI) gets exactly that; ``None`` means "the
+    deployment's schema from :func:`~schedule_manager.config.get_schema_name`".
+    One resolution point keeps the DDL and the runtime connection config
+    agreeing on which schema this application owns.
     """
-    return CreateTableStatement(
-        dialect=dialect,
-        table=ColumnClauses.table(USERS_TABLE, dialect),
-        columns=[
-            ColumnClauses.definition(
-                dialect, "id", VarCharType(dialect, length=OWNER_KEY_LENGTH),
-                primary_key=True, not_null=True,
-            ),
-            ColumnClauses.definition(
-                dialect, "username", VarCharType(dialect, length=64),
-                not_null=True, unique=True,
-            ),
-            ColumnClauses.definition(
-                dialect, "is_active", BooleanType(dialect),
-                not_null=True, default=True,
-            ),
-            ColumnClauses.definition(
-                dialect, "created_at", TimestampTzType(dialect), not_null=True
-            ),
-            ColumnClauses.definition(
-                dialect, "updated_at", TimestampTzType(dialect), not_null=True
-            ),
-        ],
+
+    @staticmethod
+    def resolve(schema: str | None) -> str | None:
+        """The named schema, else the deployment's own."""
+        if schema is None:
+            return get_schema_name() or None
+        return schema or None
+
+
+# ── schema ───────────────────────────────────────────────────────────────────
+
+
+def create_schema(dialect: SQLDialectBase, schema: str | None = None) -> CreateSchemaStatement:
+    """``CREATE SCHEMA IF NOT EXISTS <schema>``."""
+    return CreateSchemaStatement(
+        dialect,
+        Schema(dialect, SchemaQualification.resolve(schema)),
         if_not_exists=True,
     )
 
 
-def create_tokens_table(dialect: "SQLDialectBase") -> CreateTableStatement:
-    """``CREATE TABLE IF NOT EXISTS sm_api_tokens``.
-
-    ``user_id`` is the same text owner key as every other user-scoped column,
-    and ``RESTRICT``: the token is a credential with its own life, and deleting
-    a user must not silently destroy it.
-    """
-    return CreateTableStatement(
-        dialect=dialect,
-        table=ColumnClauses.table(TOKENS_TABLE, dialect),
-        columns=[
-            ColumnClauses.definition(
-                dialect, "id", PostgresSerialType(dialect), primary_key=True
-            ),
-            ColumnClauses.definition(
-                dialect, "user_id", VarCharType(dialect, length=OWNER_KEY_LENGTH),
-                not_null=True,
-                references=(USERS_TABLE, "id"),
-                on_delete=ReferentialAction.RESTRICT,
-            ),
-            ColumnClauses.definition(
-                dialect, "token_hash", CharType(dialect, length=64),
-                not_null=True, unique=True,
-            ),
-            ColumnClauses.definition(dialect, "label", VarCharType(dialect, length=64)),
-            ColumnClauses.definition(dialect, "expires_at", TimestampTzType(dialect)),
-            ColumnClauses.definition(dialect, "revoked_at", TimestampTzType(dialect)),
-            ColumnClauses.definition(
-                dialect, "created_at", TimestampTzType(dialect), not_null=True
-            ),
-            ColumnClauses.definition(
-                dialect, "updated_at", TimestampTzType(dialect), not_null=True
-            ),
-        ],
-        if_not_exists=True,
+def drop_schema(dialect: SQLDialectBase, schema: str | None = None) -> DropSchemaStatement:
+    """``DROP SCHEMA IF EXISTS <schema>``, without cascading outside it."""
+    return DropSchemaStatement(
+        dialect,
+        Schema(dialect, SchemaQualification.resolve(schema)),
+        if_exists=True,
+        restrict=True,
     )
 
 
-def create_token_scopes_table(dialect: "SQLDialectBase") -> CreateTableStatement:
-    """``CREATE TABLE IF NOT EXISTS sm_api_token_scopes``.
+# ── identity rows (owned by rhosocial.user) ─────────────────────────────────
 
-    ``api_token_id`` is ``CASCADE``: the scope rows are a child collection with
-    no independent meaning, so they are garbage once the token is gone.
 
-    The composite primary key is the one constraint in this schema whose name
-    reaches the SQL.  It is derived from the table, because constraint names
-    share one namespace with index names and a name written out by hand outlives
-    the table it belongs to — keeping the old one blocked ``CREATE TABLE`` on the
-    renamed table with "relation already exists".
-    """
-    return CreateTableStatement(
-        dialect=dialect,
-        table=ColumnClauses.table(SCOPES_TABLE, dialect),
-        columns=[
-            ColumnClauses.definition(
-                dialect, "api_token_id", IntegerType(dialect),
-                not_null=True,
-                references=(TOKENS_TABLE, "id"),
-                on_delete=ReferentialAction.CASCADE,
-            ),
-            ColumnClauses.definition(
-                dialect, "scope", VarCharType(dialect, length=64), not_null=True
-            ),
-        ],
-        table_constraints=[
-            TableConstraint(
-                dialect,
-                branch=TablePrimaryKeyConstraint(dialect, ["api_token_id", "scope"]),
-                name=f"pk_{SCOPES_TABLE}",
-            )
-        ],
-        if_not_exists=True,
+def create_users_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateTableStatement:
+    """``CREATE TABLE IF NOT EXISTS <schema>.users`` from the library's definition."""
+    return user_ddl.create_table(
+        dialect, USERS_TABLE, if_not_exists=True, schema=SchemaQualification.resolve(schema)
     )
 
 
-def create_schedules_table(dialect: "SQLDialectBase") -> CreateTableStatement:
-    """``CREATE TABLE IF NOT EXISTS sm_schedules``.
+def create_user_infos_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateTableStatement:
+    """``CREATE TABLE IF NOT EXISTS <schema>.user_infos`` (login name, status)."""
+    return user_ddl.create_table(
+        dialect,
+        USER_INFOS_TABLE,
+        if_not_exists=True,
+        schema=SchemaQualification.resolve(schema),
+    )
 
-    ``user_id`` is the opaque text owner key (a token ``sub`` or a local UUID)
-    and deliberately carries **no** foreign key to ``sm_users``.  Under a central
-    authorization server the owner is an identity this service keeps no row
-    for, so a reference would refuse every write; under the local system the
-    key is still an account's ``id``, and attribution survives because
-    ``close_account`` deactivates rather than deletes.
+
+def create_password_auths_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateTableStatement:
+    """``CREATE TABLE IF NOT EXISTS <schema>.password_auths`` (scrypt credentials)."""
+    return user_ddl.create_table(
+        dialect,
+        PASSWORD_AUTHS_TABLE,
+        if_not_exists=True,
+        schema=SchemaQualification.resolve(schema),
+    )
+
+
+def create_local_tokens_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateTableStatement:
+    """``CREATE TABLE IF NOT EXISTS <schema>.local_tokens`` (opaque MCP credentials)."""
+    return user_ddl.create_table(
+        dialect,
+        LOCAL_TOKENS_TABLE,
+        if_not_exists=True,
+        schema=SchemaQualification.resolve(schema),
+    )
+
+
+def create_user_infos_status_index(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateIndexStatement:
+    """``CREATE INDEX IF NOT EXISTS idx_user_infos_status``."""
+    return user_ddl.create_index(
+        dialect,
+        USER_INFOS_TABLE,
+        USER_INFOS_STATUS_INDEX,
+        if_not_exists=True,
+        schema=SchemaQualification.resolve(schema),
+    )
+
+
+def create_local_tokens_user_index(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateIndexStatement:
+    """``CREATE INDEX IF NOT EXISTS idx_local_tokens_user``."""
+    return user_ddl.create_index(
+        dialect,
+        LOCAL_TOKENS_TABLE,
+        LOCAL_TOKENS_USER_INDEX,
+        if_not_exists=True,
+        schema=SchemaQualification.resolve(schema),
+    )
+
+
+# ── this service's own row ──────────────────────────────────────────────────
+
+
+def create_schedules_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateTableStatement:
+    """``CREATE TABLE IF NOT EXISTS <schema>.sm_schedules``.
+
+    ``user_id`` is the opaque text owner key — a token ``sub`` under a central
+    authorization server, a local user id rendered as text in a standalone
+    deployment — and deliberately carries **no** foreign key.  A console subject
+    has no row in this database at all, so a reference would refuse every write,
+    and a standalone account's key is text while ``users.id`` is an integer.
     """
+    qualified = SchemaQualification.resolve(schema)
     return CreateTableStatement(
         dialect=dialect,
-        table=ColumnClauses.table(SCHEDULES_TABLE, dialect),
+        table=ColumnClauses.table(SCHEDULES_TABLE, dialect, qualified),
         columns=[
             ColumnClauses.definition(
                 dialect, Schedule.primary_key_columns()[0],
@@ -247,64 +279,94 @@ def create_schedules_table(dialect: "SQLDialectBase") -> CreateTableStatement:
     )
 
 
-def create_tokens_user_index(dialect: "SQLDialectBase") -> CreateIndexStatement:
-    """``CREATE INDEX IF NOT EXISTS ix_sm_api_tokens_user``."""
-    return StatementClauses.create_index(
-        dialect, f"ix_{TOKENS_TABLE}_user", TOKENS_TABLE, ["user_id"]
-    )
-
-
-def create_token_scopes_scope_index(dialect: "SQLDialectBase") -> CreateIndexStatement:
-    """``CREATE INDEX IF NOT EXISTS ix_sm_api_token_scopes_scope``."""
-    return StatementClauses.create_index(
-        dialect, f"ix_{SCOPES_TABLE}_scope", SCOPES_TABLE, ["scope"]
-    )
-
-
-def create_schedules_user_index(dialect: "SQLDialectBase") -> CreateIndexStatement:
+def create_schedules_user_index(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> CreateIndexStatement:
     """``CREATE INDEX IF NOT EXISTS ix_sm_schedules_user``."""
     return StatementClauses.create_index(
-        dialect, f"ix_{SCHEDULES_TABLE}_user", SCHEDULES_TABLE, ["user_id"]
+        dialect,
+        f"ix_{SCHEDULES_TABLE}_user",
+        SCHEDULES_TABLE,
+        ["user_id"],
+        schema=SchemaQualification.resolve(schema),
     )
 
 
-def drop_users_table(dialect: "SQLDialectBase") -> DropTableStatement:
-    """``DROP TABLE IF EXISTS sm_users``."""
-    return StatementClauses.drop_table(dialect, USERS_TABLE)
+# ── drops ───────────────────────────────────────────────────────────────────
 
 
-def drop_tokens_table(dialect: "SQLDialectBase") -> DropTableStatement:
-    """``DROP TABLE IF EXISTS sm_api_tokens``."""
-    return StatementClauses.drop_table(dialect, TOKENS_TABLE)
+def drop_schedules_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> DropTableStatement:
+    """``DROP TABLE IF EXISTS <schema>.sm_schedules``."""
+    return StatementClauses.drop_table(
+        dialect, SCHEDULES_TABLE, SchemaQualification.resolve(schema)
+    )
 
 
-def drop_token_scopes_table(dialect: "SQLDialectBase") -> DropTableStatement:
-    """``DROP TABLE IF EXISTS sm_api_token_scopes``."""
-    return StatementClauses.drop_table(dialect, SCOPES_TABLE)
+def drop_local_tokens_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> DropTableStatement:
+    """``DROP TABLE IF EXISTS <schema>.local_tokens``."""
+    return user_ddl.drop_table(
+        dialect, LOCAL_TOKENS_TABLE, if_exists=True, schema=SchemaQualification.resolve(schema)
+    )
 
 
-def drop_schedules_table(dialect: "SQLDialectBase") -> DropTableStatement:
-    """``DROP TABLE IF EXISTS sm_schedules``."""
-    return StatementClauses.drop_table(dialect, SCHEDULES_TABLE)
+def drop_password_auths_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> DropTableStatement:
+    """``DROP TABLE IF EXISTS <schema>.password_auths``."""
+    return user_ddl.drop_table(
+        dialect,
+        PASSWORD_AUTHS_TABLE,
+        if_exists=True,
+        schema=SchemaQualification.resolve(schema),
+    )
+
+
+def drop_user_infos_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> DropTableStatement:
+    """``DROP TABLE IF EXISTS <schema>.user_infos``."""
+    return user_ddl.drop_table(
+        dialect,
+        USER_INFOS_TABLE,
+        if_exists=True,
+        schema=SchemaQualification.resolve(schema),
+    )
+
+
+def drop_users_table(
+    dialect: SQLDialectBase, schema: str | None = None
+) -> DropTableStatement:
+    """``DROP TABLE IF EXISTS <schema>.users``."""
+    return user_ddl.drop_table(
+        dialect, USERS_TABLE, if_exists=True, schema=SchemaQualification.resolve(schema)
+    )
 
 
 #: The CREATE chain in dependency order, by the qualified name the resolver and
 #: the CLI address each step by.  A referenced table is created before the one
 #: pointing at it; indexes follow the tables they index.
 CREATE_STATEMENTS: tuple[str, ...] = (
+    f"{__name__}.create_schema",
     f"{__name__}.create_users_table",
-    f"{__name__}.create_tokens_table",
-    f"{__name__}.create_token_scopes_table",
+    f"{__name__}.create_user_infos_table",
+    f"{__name__}.create_password_auths_table",
+    f"{__name__}.create_local_tokens_table",
     f"{__name__}.create_schedules_table",
-    f"{__name__}.create_tokens_user_index",
-    f"{__name__}.create_token_scopes_scope_index",
+    f"{__name__}.create_user_infos_status_index",
+    f"{__name__}.create_local_tokens_user_index",
     f"{__name__}.create_schedules_user_index",
 )
 
 #: Children before parents, so no statement has to rely on ``CASCADE``.
 DROP_STATEMENTS: tuple[str, ...] = (
     f"{__name__}.drop_schedules_table",
-    f"{__name__}.drop_token_scopes_table",
-    f"{__name__}.drop_tokens_table",
+    f"{__name__}.drop_local_tokens_table",
+    f"{__name__}.drop_password_auths_table",
+    f"{__name__}.drop_user_infos_table",
     f"{__name__}.drop_users_table",
+    f"{__name__}.drop_schema",
 )

@@ -3,13 +3,15 @@
 Four things are pinned here, none of which needs a database or a network:
 
 * **source selection** — the deployment's mode decides the one credential
-  source, and nothing sniffs a request to decide it;
+  source, and nothing sniffs a request to decide it.  ``local`` selects the
+  library's ``AsyncLocalTokenVerifier`` (behind a connection-scope adapter);
+  ``agentplane`` selects the console's JWKS verifier.
 * **a console token owns a row** — a verified ``sub`` is the value written to
   ``sm_schedules.user_id`` and the value the scoped query filters on, with no
-  projection table in between;
+  projection table in between, and with no local identity constructed at all.
 * **the protected-resource document** — it names the central issuer in
   ``agentplane`` mode, and is absent (404) in ``local`` mode, because there is
-  no authorization server to advertise;
+  no authorization server to advertise.
 * **the manifest's identity block** — it tells the management plane which
   binding this deployment's tokens have.
 
@@ -21,31 +23,30 @@ without touching an authorization server.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from rhosocial.activerecord.backend.errors import DatabaseError
-from rhosocial.agentplane.security import JwtTokenVerifier, Principal
+from rhosocial.agentplane.security import JwtTokenVerifier
+from rhosocial.user.identity.token import AsyncLocalTokenVerifier
 
+from schedule_manager.auth import SCOPES, WRITE
 from schedule_manager.config import (
     IDENTITY_AGENTPLANE,
     IDENTITY_FIELDS,
     IDENTITY_LOCAL,
+    LOGIN_FIELDS,
     EnvironmentNames,
     IdentityConfig,
+    LoginConfig,
     ServerConfig,
+    get_login_config,
 )
-from schedule_manager.credentials import (
-    ApiTokenCredentialSource,
-    CredentialSources,
-    SdkTokenVerifier,
-)
+from schedule_manager.credentials import CredentialSources, PooledSource
 from schedule_manager.identity import (
     current_user_id,
-    reset_cli_identity,
-    set_cli_principal,
 )
 from schedule_manager.mcp_server import (
     MANIFEST_PATH,
@@ -53,8 +54,7 @@ from schedule_manager.mcp_server import (
     PRM_PATH,
     _Assembly,
 )
-from schedule_manager.models import SCOPES, Schedule
-from schedule_manager.models.user import WRITE
+from schedule_manager.models import Schedule
 
 ISSUER = "https://id.example.com/realms/rhosocial"
 JWKS_URI = ISSUER + "/protocol/openid-connect/certs"
@@ -69,6 +69,7 @@ CONSOLE = IdentityConfig(
     audience="schedule",
     resource=RESOURCE,
 )
+LOCAL = IdentityConfig(system=IDENTITY_LOCAL, resource=RESOURCE)
 SERVER = ServerConfig(
     public_url="https://schedule.example.com",
     allowed_hosts=("schedule.example.com:*", "127.0.0.1:*", "localhost:*"),
@@ -78,12 +79,30 @@ SERVER = ServerConfig(
 
 @pytest.fixture(autouse=True)
 def _clean_identity_env(monkeypatch):
-    """Every case starts from "nothing configured", so a `.env` cannot decide."""
+    """Every case starts from "nothing configured", so a `.env` cannot decide.
+
+    The session secret is the exception: the standalone assembly builds its
+    sign-in surface on first use, so every local-mode test needs one.  It is
+    re-set to the suite's test value rather than left absent.
+    """
     names = EnvironmentNames.from_environment()
-    for field in IDENTITY_FIELDS:
+    for field in (*IDENTITY_FIELDS, *LOGIN_FIELDS):
         monkeypatch.delenv(names.branded(field), raising=False)
         monkeypatch.delenv(names.legacy(field), raising=False)
+    monkeypatch.setenv(
+        names.branded("LOGIN_SESSION_SECRET"), "offline-test-session-secret"
+    )
     yield
+
+
+def _identity() -> IdentityConfig:
+    from schedule_manager.config import get_identity_config
+
+    return get_identity_config()
+
+
+def _names() -> EnvironmentNames:
+    return EnvironmentNames.from_environment()
 
 
 # ── Configuration ────────────────────────────────────────────────────────────
@@ -96,63 +115,60 @@ class TestIdentityConfig:
         assert identity.is_agentplane is False
 
     def test_get_reads_the_canonical_names(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_ISSUER", ISSUER)
+        names = _names()
+        monkeypatch.setenv(names.branded("IDENTITY_SYSTEM"), IDENTITY_AGENTPLANE)
+        monkeypatch.setenv(names.branded("IDENTITY_OAUTH_ISSUER"), ISSUER)
         identity = _identity()
         assert identity.is_agentplane is True
         assert identity.issuer == ISSUER
 
     def test_unknown_system_is_refused(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", "keycloak")
+        monkeypatch.setenv(_names().branded("IDENTITY_SYSTEM"), "keycloak")
         with pytest.raises(DatabaseError, match="not a registered identity system"):
             _identity()
 
     def test_agentplane_requires_an_issuer(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
+        names = _names()
+        monkeypatch.setenv(names.branded("IDENTITY_SYSTEM"), IDENTITY_AGENTPLANE)
         with pytest.raises(DatabaseError, match="OAUTH_ISSUER is required"):
             _identity()
 
     def test_issuer_must_be_an_absolute_url(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_ISSUER", "not-a-url")
+        names = _names()
+        monkeypatch.setenv(names.branded("IDENTITY_SYSTEM"), IDENTITY_AGENTPLANE)
+        monkeypatch.setenv(names.branded("IDENTITY_OAUTH_ISSUER"), "not-a-url")
         with pytest.raises(DatabaseError, match="not an absolute http"):
             _identity()
 
     def test_jwks_uri_defaults_to_the_keycloak_path(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_ISSUER", ISSUER + "/")
+        names = _names()
+        monkeypatch.setenv(names.branded("IDENTITY_SYSTEM"), IDENTITY_AGENTPLANE)
+        monkeypatch.setenv(names.branded("IDENTITY_OAUTH_ISSUER"), ISSUER + "/")
         assert _identity().jwks_uri == JWKS_URI
 
     def test_jwks_uri_can_be_overridden(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_ISSUER", ISSUER)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_JWKS_URI", "https://keys.example.com/x")
+        names = _names()
+        monkeypatch.setenv(names.branded("IDENTITY_SYSTEM"), IDENTITY_AGENTPLANE)
+        monkeypatch.setenv(names.branded("IDENTITY_OAUTH_ISSUER"), ISSUER)
+        monkeypatch.setenv(
+            names.branded("IDENTITY_OAUTH_JWKS_URI"), "https://keys.example.com/x"
+        )
         assert _identity().jwks_uri == "https://keys.example.com/x"
 
     def test_audience_defaults_to_the_app_id(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_ISSUER", ISSUER)
+        names = _names()
+        monkeypatch.setenv(names.branded("IDENTITY_SYSTEM"), IDENTITY_AGENTPLANE)
+        monkeypatch.setenv(names.branded("IDENTITY_OAUTH_ISSUER"), ISSUER)
         assert _identity().audience == "schedule"
 
     def test_resource_defaults_to_the_mcp_endpoint(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_PUBLIC_URL", "https://schedule.example.com")
+        monkeypatch.setenv(_names().branded("PUBLIC_URL"), "https://schedule.example.com")
         assert _identity().resource == RESOURCE
 
-    def test_resource_can_be_overridden(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_RESOURCE", "https://api.example.com/sched")
-        assert _identity().resource == "https://api.example.com/sched"
-
-    def test_local_mode_needs_no_issuer(self, monkeypatch):
-        """The standalone system issues its own tokens; there is no AS to name."""
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_LOCAL)
+    def test_local_mode_needs_no_issuer(self):
         identity = _identity()
         assert identity.issuer == ""
         assert identity.jwks_uri == ""
-
-    def test_local_mode_has_no_authorization_server_but_still_names_a_resource(self):
-        identity = IdentityConfig(system=IDENTITY_LOCAL)
-        assert identity.issuer_url(SERVER.public_url) == SERVER.public_url
-        assert identity.resource_url(SERVER.public_url) == RESOURCE
 
     def test_console_mode_names_the_issuer_and_derives_the_jwks(self):
         identity = IdentityConfig(system=IDENTITY_AGENTPLANE, issuer=ISSUER)
@@ -160,110 +176,134 @@ class TestIdentityConfig:
         assert identity.jwks_uri == JWKS_URI
 
 
-def _identity() -> IdentityConfig:
-    from schedule_manager.config import get_identity_config
+class TestLoginConfig:
+    """The standalone sign-in values, and the refusals around them."""
 
-    return get_identity_config()
+    def test_the_session_secret_has_no_default(self, monkeypatch):
+        names = _names()
+        monkeypatch.delenv(names.branded("LOGIN_SESSION_SECRET"), raising=False)
+        monkeypatch.delenv(names.legacy("LOGIN_SESSION_SECRET"), raising=False)
+        with pytest.raises(DatabaseError, match="LOGIN_SESSION_SECRET"):
+            get_login_config()
+
+    def test_cookie_names_come_from_the_environment(self, monkeypatch):
+        names = _names()
+        monkeypatch.setenv(names.branded("LOGIN_SESSION_SECRET"), "s3cret")
+        monkeypatch.setenv(names.branded("LOGIN_SESSION_COOKIE"), "acme_session")
+        monkeypatch.setenv(names.branded("LOGIN_CSRF_COOKIE"), "acme_csrf")
+        monkeypatch.setenv(names.branded("LOCALE_COOKIE"), "acme_locale")
+        config = get_login_config()
+        assert config.cookie_name == "acme_session"
+        assert config.csrf_cookie_name == "acme_csrf"
+        assert config.locale_cookie_name == "acme_locale"
+
+    def test_secure_follows_the_public_scheme(self, monkeypatch):
+        names = _names()
+        monkeypatch.setenv(names.branded("LOGIN_SESSION_SECRET"), "s3cret")
+        monkeypatch.setenv(names.branded("PUBLIC_URL"), "https://schedule.example.com")
+        assert get_login_config().secure is True
+        monkeypatch.setenv(names.branded("PUBLIC_URL"), "http://127.0.0.1:8000")
+        assert get_login_config().secure is False
+
+    def test_the_cookie_is_host_only(self):
+        config = LoginConfig(
+            secret="s3cret",
+            cookie_name="schedule_session",
+            csrf_cookie_name="csrf_token",
+            locale_cookie_name="RHOSOCIAL_LOCALE",
+            ttl_seconds=60,
+            secure=True,
+            samesite="lax",
+        )
+        cookie = config.cookie()
+        assert cookie.domain == ""
+        assert cookie.path == "/"
+        assert cookie.name == "schedule_session"
+        assert cookie.wire_samesite == "lax"
+
+    def test_an_unknown_samesite_is_refused(self):
+        with pytest.raises(DatabaseError, match="lax / strict / none"):
+            LoginConfig(
+                secret="s3cret",
+                cookie_name="schedule_session",
+                csrf_cookie_name="csrf_token",
+                locale_cookie_name="RHOSOCIAL_LOCALE",
+                ttl_seconds=60,
+                secure=True,
+                samesite="sometimes",
+            )
+
+    def test_the_session_verifier_is_the_library_one(self):
+        config = LoginConfig(
+            secret="s3cret",
+            cookie_name="schedule_session",
+            csrf_cookie_name="csrf_token",
+            locale_cookie_name="RHOSOCIAL_LOCALE",
+            ttl_seconds=60,
+            secure=True,
+            samesite="lax",
+        )
+        verifier = config.session_verifier()
+        from rhosocial.user.identity.session import AsyncLocalSessionVerifier
+
+        assert isinstance(verifier, AsyncLocalSessionVerifier)
 
 
 # ── Source selection ─────────────────────────────────────────────────────────
 
 
 class TestSourceSelection:
-    def test_local_mode_selects_the_token_table(self):
-        source = CredentialSources.from_identity(_identity())
-        assert isinstance(source, ApiTokenCredentialSource)
+    def test_local_mode_wraps_the_library_token_verifier(self):
+        source = CredentialSources.from_identity(
+            LOCAL,
+            resource=RESOURCE,
+            pool=lambda: None,
+            connection=lambda _pool: None,
+        )
+        assert isinstance(source, PooledSource)
+        assert isinstance(source.verifier, AsyncLocalTokenVerifier)
+        assert source.verifier.resource == RESOURCE
         # Nothing to discover: there is no authorization server behind it.
         assert source.metadata() is None
 
     def test_agentplane_mode_selects_the_jwks_verifier(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_ISSUER", ISSUER)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_RESOURCE", RESOURCE)
-        source = CredentialSources.from_identity(_identity())
+        names = _names()
+        monkeypatch.setenv(names.branded("IDENTITY_SYSTEM"), IDENTITY_AGENTPLANE)
+        monkeypatch.setenv(names.branded("IDENTITY_OAUTH_ISSUER"), ISSUER)
+        source = CredentialSources.from_identity(
+            CONSOLE,
+            resource=RESOURCE,
+            pool=lambda: None,
+            connection=lambda _pool: None,
+        )
         assert isinstance(source, JwtTokenVerifier)
         assert source.issuer == ISSUER
         assert source.audience == ("schedule",)
         assert source.resource == RESOURCE
         assert source.metadata()["authorization_servers"] == [ISSUER]
 
-    def test_symmetric_algorithms_are_never_accepted(self, monkeypatch):
+    def test_symmetric_algorithms_are_never_accepted(self):
         """A JWKS serves public keys; HS* against one is the confusion forgery."""
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", IDENTITY_AGENTPLANE)
-        monkeypatch.setenv("SCHEDULE_IDENTITY_OAUTH_ISSUER", ISSUER)
-        source = CredentialSources.from_identity(_identity())
+        source = CredentialSources.from_identity(
+            CONSOLE,
+            resource=RESOURCE,
+            pool=lambda: None,
+            connection=lambda _pool: None,
+        )
         assert not any(
             algorithm.upper().startswith("HS") for algorithm in source.algorithms
         )
         assert "RS256" in source.algorithms
 
     def test_an_unknown_system_fails_before_a_source_exists(self, monkeypatch):
-        monkeypatch.setenv("SCHEDULE_IDENTITY_SYSTEM", "saml")
+        monkeypatch.setenv(_names().branded("IDENTITY_SYSTEM"), "saml")
         with pytest.raises(DatabaseError, match="not a registered identity system"):
-            CredentialSources.from_identity(_identity())
+            _identity()
 
-    def test_the_sdk_verifier_is_the_source_itself_when_it_speaks_the_dialect(self):
-        """agentplane's verifier returns ``AccessToken`` itself and needs no
-        database, so wrapping it would add a layer and lose its claims."""
-        source = CredentialSources.from_identity(CONSOLE)
-        assert CredentialSources.sdk_verifier(source) is source
-
-    def test_the_sdk_verifier_wraps_a_source_that_needs_the_pool(self):
-        source = ApiTokenCredentialSource()
-        verifier = CredentialSources.sdk_verifier(source)
-        assert isinstance(verifier, SdkTokenVerifier)
-        assert verifier.source is source
-
-
-class _Source:
-    """A source that records being asked, so the wiring can be observed."""
-
-    def __init__(self, principal):
-        self.principal = principal
-        self.calls = 0
-
-    def metadata(self):
-        return None
-
-    async def verify(self, token):
-        self.calls += 1
-        return self.principal
-
-
-class _Pool:
-    def connection(self):  # pragma: no cover - the opener enters the scope
-        raise AssertionError("the opener is what enters the scope")
-
-
-class _Opener:
-    """Records that a connection scope was opened around the resolution."""
-
-    def __init__(self) -> None:
-        self.opened = 0
-
-    def __call__(self, pool):
-        from contextlib import asynccontextmanager
-
-        @asynccontextmanager
-        async def _scope():
-            self.opened += 1
-            yield None
-
-        return _scope()
-
-
-async def test_the_wrapper_opens_a_connection_scope_only_when_there_is_a_pool():
-    source = _Source(Principal(subject="sub-a"))
-    opener = _Opener()
-
-    no_pool = SdkTokenVerifier(source, pool=lambda: None, connection=opener)
-    assert (await no_pool.verify("t")).subject == "sub-a"
-    assert opener.opened == 0
-
-    with_pool = SdkTokenVerifier(source, pool=lambda: _Pool(), connection=opener)
-    assert (await with_pool.verify("t")).subject == "sub-a"
-    assert opener.opened == 1
-    assert source.calls == 2
+    def test_the_server_and_the_gate_share_one_verifier(self):
+        assembly = _Assembly(CONSOLE, SERVER)
+        assert assembly.verifier is assembly.source
+        assert isinstance(assembly.source, JwtTokenVerifier)
 
 
 # ── A console token owns its row ─────────────────────────────────────────────
@@ -280,7 +320,7 @@ class _Keypair:
         self.jwk.update({"kid": KID, "alg": "RS256", "use": "sig"})
 
     def token(self, **overrides) -> str:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         claims = {
             "iss": ISSUER,
             "aud": "schedule",
@@ -309,7 +349,9 @@ def console_source(keypair):
         return {"keys": [keypair.jwk]}
 
     cache = AsyncJwksCache(JWKS_URI, fetch=fetch)
-    return CredentialSources.from_identity(CONSOLE, jwks=cache)
+    return CredentialSources.from_identity(
+        CONSOLE, resource=RESOURCE, pool=lambda: None, connection=lambda _pool: None, jwks=cache
+    )
 
 
 def _bind_token(access):
@@ -338,8 +380,7 @@ class TestConsoleTokenOwnsItsRow:
             auth_context_var.reset(reset)
 
     async def test_a_token_for_another_audience_is_refused(self, console_source, keypair):
-        token = keypair.token(aud="calendar")
-        assert await console_source.verify_token(token) is None
+        assert await console_source.verify_token(keypair.token(aud="calendar")) is None
 
     async def test_a_token_from_another_issuer_is_refused(self, console_source, keypair):
         token = keypair.token(iss="https://evil.example.com/realms/rhosocial")
@@ -369,8 +410,7 @@ class TestConsoleTokenOwnsItsRow:
         finally:
             auth_context_var.reset(reset)
         assert data["user_id"] == SUB
-        # The in-memory object carries it too, so a caller cannot observe the
-        # placeholder after a successful write.
+        assert isinstance(data["user_id"], str)
         assert schedule.user_id == SUB
 
     async def test_the_scoped_query_filters_on_the_subject(
@@ -387,14 +427,28 @@ class TestConsoleTokenOwnsItsRow:
         assert '"user_id" = %s' in sql
         assert SUB in params
 
-    async def test_no_token_table_row_is_needed(self, console_source, keypair, monkeypatch):
-        """The whole console check is the JWT: ``sm_api_tokens`` is never read."""
-        from schedule_manager.models import User
+    async def test_no_local_identity_is_constructed(self, console_source, monkeypatch):
+        """A console deployment never builds the standalone sign-in surface."""
+        import schedule_manager.mcp_server as server
+
+        def refuse(*_args, **_kwargs):
+            raise AssertionError("console mode must not construct a local identity")
+
+        monkeypatch.setattr(server.LocalIdentity, "from_config", staticmethod(refuse))
+        monkeypatch.setattr(server, "get_login_config", refuse)
+        assembly = _Assembly(CONSOLE, SERVER, source=console_source)
+        assert assembly.local_identity is None
+        assembly.app()
+        assert assembly.local_identity is None
+
+    async def test_a_console_token_needs_no_identity_table(self, console_source, keypair, monkeypatch):
+        """The whole console check is the JWT: no local table is read."""
+        from rhosocial.user.identity.token import AsyncLocalToken
 
         async def refuse(_token):
-            raise AssertionError("a console token must not be looked up in sm_api_tokens")
+            raise AssertionError("a console token must not be looked up locally")
 
-        monkeypatch.setattr(User, "resolve_token", staticmethod(refuse))
+        monkeypatch.setattr(AsyncLocalToken, "find_one", staticmethod(refuse))
         access = await console_source.verify_token(keypair.token())
         assert access is not None
         assert access.subject == SUB
@@ -457,9 +511,7 @@ class TestProtectedResourceMetadata:
         A 404 is the honest answer: a document naming one would send a client to
         a host that cannot issue a token for this service.
         """
-        assembly = _Assembly(
-            IdentityConfig(system=IDENTITY_LOCAL, resource=RESOURCE), SERVER
-        )
+        assembly = _Assembly(LOCAL, SERVER)
         capture = await _get(PRM_PATH, assembly)
         assert capture.status == 404
 
@@ -476,9 +528,7 @@ class TestManifestIdentityBlock:
         assert document["identity"]["audience"] == "schedule"
 
     async def test_local_mode_declares_a_self_issued_token(self):
-        assembly = _Assembly(
-            IdentityConfig(system=IDENTITY_LOCAL, resource=RESOURCE), SERVER
-        )
+        assembly = _Assembly(LOCAL, SERVER)
         capture = await _get(MANIFEST_PATH, assembly)
         document = capture.json()
         assert document["identity"]["binding"] == "self_issued_token"
@@ -505,7 +555,10 @@ def _scope(authorization: str) -> dict:
         "type": "http",
         "method": "POST",
         "path": MCP_PATH,
-        "headers": [(b"host", b"127.0.0.1:8000"), (b"authorization", authorization.encode())],
+        "headers": [
+            (b"host", b"127.0.0.1:8000"),
+            (b"authorization", authorization.encode()),
+        ],
     }
 
 
@@ -564,22 +617,3 @@ class TestGateInConsoleMode:
             capture,
         )
         assert downstream.called is True
-
-
-class TestStandaloneRowOwner:
-    def test_a_local_owner_key_is_a_uuid_shaped_text(self):
-        from schedule_manager.models import User
-
-        key = User.new_id()
-        assert isinstance(key, str)
-        assert len(key) == 36
-        assert key.count("-") == 4
-        # The same column type, the same seam: nothing downstream branches on
-        # which identity system minted the key.
-        tokens = set_cli_principal(Principal(central_user_id=key), "sm_test")
-        try:
-            schedule = Schedule(title="standalone")
-            data = schedule.prepare_save_data({"title": "standalone"}, is_new=True)
-        finally:
-            reset_cli_identity(tokens)
-        assert data["user_id"] == key

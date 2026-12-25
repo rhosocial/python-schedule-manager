@@ -1,23 +1,20 @@
-"""ActiveRecord models.  Import them from this package, not from submodules."""
+"""ActiveRecord models owned by this service.  Import them from this package.
+
+The identity rows are **not** here: ``users`` / ``user_infos`` /
+``password_auths`` / ``local_tokens`` belong to :mod:`rhosocial.user`, and this
+package does not keep a second copy of them.  Only ``Schedule`` is this
+service's own table; the user-scoped query and the ownership mixin it uses are
+in :mod:`schedule_manager.models.base`.
+"""
 
 from __future__ import annotations
 
 from .base import JsonbListMixin, UserOwnedMixin, UserScopedQuery
 from .schedule import Schedule
-from .token import ApiToken, ApiTokenScope, generate_token, hash_token
-from .user import DEFAULT_SCOPES, SCOPES, User, UserAccountMixin
 
 __all__ = [
-    "ApiToken",
-    "ApiTokenScope",
-    "DEFAULT_SCOPES",
     "JsonbListMixin",
-    "SCOPES",
     "Schedule",
-    "User",
-    "UserAccountMixin",
     "UserOwnedMixin",
     "UserScopedQuery",
-    "generate_token",
-    "hash_token",
 ]

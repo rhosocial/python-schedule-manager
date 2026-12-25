@@ -3,9 +3,16 @@
 All output is JSON by default (envelope structure). Use --human for human-readable.
 All parameters are named (--key value). No interactive prompts.
 
-Identity comes from a bearer token (``--token`` / ``SCHEDULE_TOKEN`` /
-``SCHEDULE_TOKEN_FILE``).  The same credential a remote MCP client sends in the
-``Authorization`` header is accepted here, so one token works on both surfaces.
+Identity comes from a bearer token (``--token`` / ``RHOSOCIAL_SCHEDULE_TOKEN`` /
+``RHOSOCIAL_SCHEDULE_TOKEN_FILE``).  The same credential a remote MCP client
+sends in the ``Authorization`` header is accepted here, so one token works on
+both surfaces, and it is verified by the same object the server uses.
+
+Account and token management is authorised by local access to the database, not
+by a token: whoever can run this process already holds the connection
+credentials.  The commands create and edit rows in ``rhosocial.user`` — never in
+a table of this service's own — and they exist only under the standalone
+identity system.
 """
 
 from __future__ import annotations
@@ -21,27 +28,27 @@ from pydantic import ValidationError
 from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.activerecord.connection.pool import AsyncBackendPool
 
+from .accounts import LocalAccounts
+from .auth import SCOPES, ScopeVocabulary
 from .config import (
     configure_logging,
     get_cli_pool_config,
     get_identity_config,
+    get_server_config,
     get_token,
 )
-from .credentials import ApiTokenCredentialSource, CredentialSources
+from .credentials import CredentialSources
 from .db import close_pool, connection, create_pool
 from .errors import (
-    AccountClosed,
     ScheduleManagerError,
-    Unauthenticated,
     UsernameTaken,
 )
 from .identity import (
     current_cli_principal,
-    current_cli_token,
     current_user_id,
     set_cli_principal,
 )
-from .models import SCOPES, ApiToken, Schedule, User
+from .models import Schedule
 
 # ── Exit codes ───────────────────────────────────────────────────────────────
 
@@ -116,6 +123,17 @@ def _schedule_dict(s: Schedule) -> dict:
     }
 
 
+def _profile_dict(profile: Any, *, active: bool | None = None) -> dict:
+    return {
+        "user_id": profile.user_id,
+        "username": profile.username,
+        "email": profile.email,
+        "display_name": profile.display_name,
+        "status": profile.status,
+        "active": str(profile.status) == "active" if active is None else active,
+    }
+
+
 # ── Init ─────────────────────────────────────────────────────────────────────
 
 #: Parsed arguments the helpers need before ``_run`` threads them through.
@@ -134,15 +152,11 @@ async def _init(args: argparse.Namespace) -> AsyncBackendPool | None:
     """Build the pool, configure logging, and read the token.
 
     Returns the pool rather than storing it, so that closing it has exactly one
-    owner: ``_run``.  A module-level pool needed a `global` to assign and left
-    the question of who closes it to whoever read the name next.
+    owner: ``_run``.
 
     **Authentication does not happen here.**  It is a database query, and every
     database query belongs inside :func:`~schedule_manager.db.connection`, which
-    is what binds the models to a connection.  Calling ``User.authenticate``
-    before entering that scope is what forced the old design to keep a
-    process-wide fallback backend on the models -- a binding with no connection
-    to release, and therefore one that leaked every time the pool was replaced.
+    is what binds the models to a connection.
     """
     try:
         # A CLI process is short-lived and uses one connection, so it asks for
@@ -165,56 +179,52 @@ async def _init(args: argparse.Namespace) -> AsyncBackendPool | None:
     if not token:
         _err(
             "UNAUTHENTICATED",
-            "no bearer token. Pass --token, or set SCHEDULE_TOKEN / "
-            "SCHEDULE_TOKEN_FILE (see .env.example).",
+            "no bearer token. Pass --token, or set "
+            "RHOSOCIAL_SCHEDULE_TOKEN / RHOSOCIAL_SCHEDULE_TOKEN_FILE "
+            "(see .env.example).",
             EXIT_UNAUTHENTICATED,
         )
         return None
     return pool
 
 
-async def _authenticate(token: str) -> bool:
-    """Bind the CLI identity, inside a connection scope.
+def _sources() -> Any:
+    """The credential source the deployment's identity system names.
 
-    A query like any other under the ``local`` identity system.  The caller has
-    already opened one, so the models resolve to that connection and this adds
-    no connection of its own.
-
-    Under ``agentplane`` the check is the deployment's JWT verifier — the same
-    object the server uses, so one credential is judged by exactly one
-    implementation — and no ``sm_users`` / ``sm_api_tokens`` row is read at all.
+    No pool: the caller already holds a connection for the command, and the
+    source resolves inside it.  This is the same constructor the server uses,
+    so one credential is judged by exactly one implementation.
     """
     identity = get_identity_config()
-    if identity.is_agentplane:
-        # The kernel raises for a credential it recognised and refused (wrong
-        # issuer, wrong audience, expired, bad signature) and returns ``None``
-        # for a string that is not a JWT at all.  Both are one answer here.
-        try:
-            principal = await CredentialSources.from_identity(identity).verify(token)
-        except Exception:  # noqa: BLE001 - a refusal is a 41, not a traceback
-            principal = None
-        if principal is None:
-            _err(
-                "UNAUTHENTICATED",
-                "the bearer token was refused by the identity system (unknown "
-                "issuer, wrong audience, expired, or bad signature)",
-                EXIT_UNAUTHENTICATED,
-            )
-            return False
-        set_cli_principal(principal, token)
-        return True
+    return CredentialSources.from_identity(
+        identity,
+        resource=identity.resource_url(get_server_config().public_url),
+        pool=lambda: None,
+        connection=connection,
+    )
+
+
+async def _authenticate(token: str) -> bool:
+    """Bind the CLI identity, inside the command's connection scope.
+
+    A console token is verified against the cached JWKS and a standalone one
+    against ``rhosocial.user``'s ``local_tokens`` row plus its account state.
+    An unknown, revoked, expired or disabled-account credential is one answer:
+    the caller is not authenticated.
+    """
     try:
-        # Resolved here rather than through the credential source so the two
-        # causes stay apart: `resolve_token` raises for an unknown token and
-        # for a deactivated account, and those are different exit codes.
-        record = await User.resolve_token(token)
-    except Unauthenticated as e:
-        _err("UNAUTHENTICATED", str(e), EXIT_UNAUTHENTICATED)
+        principal = await _sources().verify(token)
+    except Exception:  # noqa: BLE001 - a refusal is a 41, not a traceback
+        principal = None
+    if principal is None:
+        _err(
+            "UNAUTHENTICATED",
+            "the bearer token was refused: unknown, revoked, expired, or its "
+            "account is disabled",
+            EXIT_UNAUTHENTICATED,
+        )
         return False
-    except AccountClosed as e:
-        _err("FORBIDDEN", str(e), EXIT_FORBIDDEN)
-        return False
-    set_cli_principal(ApiTokenCredentialSource.principal(record), token)
+    set_cli_principal(principal, token)
     return True
 
 
@@ -223,42 +233,39 @@ async def _authenticate(token: str) -> bool:
 async def _cmd_whoami(args: argparse.Namespace) -> None:
     identity = get_identity_config()
     principal = current_cli_principal()
+    user_id = current_user_id()
+    granted = sorted(principal.scopes) if principal is not None else []
     if identity.is_agentplane:
         # No local account to read: the subject is the owner key, and the
         # display name is whatever the console directory put in the token.
-        claims = principal.claims if principal else {}
+        claims = getattr(principal, "claims", {}) or {}
         username = next(
             (
                 str(claims[name])
                 for name in ("name", "preferred_username", "email")
                 if claims.get(name)
             ),
-            current_user_id(),
+            user_id,
         )
         data = {
-            "user_id": current_user_id(),
+            "user_id": user_id,
             "username": username,
             "is_active": True,
-            "scopes": sorted(principal.scopes) if principal else [],
+            "scopes": granted,
             "available_scopes": list(SCOPES),
         }
         _emit(data)
         return
-    user = await User.find_one(current_user_id())
-    granted: list[str] = []
-    token = current_cli_token()
-    if principal is not None:
-        granted = sorted(principal.scopes)
-    elif token:
-        record = await User.resolve_token(token)
-        granted = list(record.scope_list or ())
+    profile = await LocalAccounts.profile_of(user_id)
     data = {
-        "user_id": user.id,
-        "username": user.username,
-        "is_active": user.is_active,
+        "user_id": user_id,
+        "username": None if profile is None else str(profile.username),
+        "is_active": False if profile is None else str(profile.status) == "active",
         "scopes": granted,
         "available_scopes": list(SCOPES),
     }
+    if profile is not None:
+        data["email"] = profile.email
     if getattr(args, "human", False):
         print(_human(data))
         sys.exit(EXIT_OK)
@@ -399,91 +406,119 @@ async def _cmd_search(args: argparse.Namespace) -> None:
     )
 
 
-# ── Management commands ──────────────────────────────────────────────────────
+# ── Management commands (rhosocial.user) ─────────────────────────────────────
 
 
-async def _cmd_user_open(args: argparse.Namespace) -> None:
+async def _cmd_user_create(args: argparse.Namespace) -> None:
     try:
-        scopes = _split_scopes(args.scope) or list(SCOPES)
-        user, token = await User.open_account(
-            args.username, scopes=scopes, label=args.label
+        user = await LocalAccounts.create(
+            args.username,
+            password=args.password,
+            email=args.email,
+            display_name=args.display_name,
         )
     except UsernameTaken as e:
         _err("VALIDATION_ERROR", str(e), EXIT_VALIDATION)
         return
-    except ValueError as e:
-        _err("VALIDATION_ERROR", str(e), EXIT_VALIDATION)
-        return
-    _emit({
-        "user_id": user.id,
-        "username": user.username,
-        "scopes": scopes,
-        "token": token,
-        "token_notice": "shown once; only its SHA-256 digest is stored",
-    })
+    profile = await LocalAccounts.profile_of(user.id)
+    data = {"created": {"user_id": user.id}}
+    if profile is not None:
+        data["created"].update(_profile_dict(profile))
+    data["password_notice"] = (
+        "the password is stored as a scrypt hash; sign in at /auth/login"
+    )
+    _emit(data)
 
 
-async def _cmd_user_close(args: argparse.Namespace) -> None:
-    user = await User.find_one(args.id)
-    if user is None:
-        _err("NOT_FOUND", f"User {args.id} not found", EXIT_NOT_FOUND)
-        return
-    await user.close_account()
-    _emit({"closed": {"id": user.id, "username": user.username}})
-
-
-async def _cmd_token_issue(args: argparse.Namespace) -> None:
-    user = await User.find_one(args.id)
-    if user is None:
-        _err("NOT_FOUND", f"User {args.id} not found", EXIT_NOT_FOUND)
-        return
-    try:
-        scopes = _split_scopes(args.scope) or list(SCOPES)
-        token, token_id = await user.issue_token(scopes=scopes, label=args.label)
-    except ValueError as e:
-        _err("VALIDATION_ERROR", str(e), EXIT_VALIDATION)
-        return
-    _emit({"user_id": user.id, "token_id": token_id, "token": token, "scopes": scopes})
-
-
-async def _cmd_token_revoke(args: argparse.Namespace) -> None:
-    record = await _find_token(args.token_id)
-    if record is None:
-        _err("NOT_FOUND", f"Token {args.token_id} not found", EXIT_NOT_FOUND)
-        return
-    user = await User.find_one(record.user_id)
-    if user is None:
-        _err("NOT_FOUND", f"User {record.user_id} not found", EXIT_NOT_FOUND)
-        return
-    await user.revoke_token(record.id)
-    _emit({"revoked": {"token_id": record.id, "label": record.label}})
-
-
-async def _cmd_token_list(args: argparse.Namespace) -> None:
-    query = ApiToken.query()
-    if args.id is not None:
-        query = query.where(ApiToken.c.user_id == args.id)
-    records = await query.order_by((ApiToken.c.id, "ASC")).all()
-    items = [
-        {
-            "id": r.id,
-            "user_id": r.user_id,
-            "label": r.label,
-            "token_hash_prefix": r.token_hash[:8],
-            "revoked": r.revoked_at is not None,
-            "expires_at": r.expires_at.isoformat() if r.expires_at else None,
-        }
-        for r in records
-    ]
+async def _cmd_user_list(args: argparse.Namespace) -> None:
+    profiles = await LocalAccounts.list()
+    items = [_profile_dict(profile) for profile in profiles]
     _emit({"items": items, "total": len(items)})
 
 
-def _split_scopes(raw: str | None) -> list[str] | None:
-    return [s.strip() for s in raw.split(",") if s.strip()] if raw else None
+async def _cmd_user_show(args: argparse.Namespace) -> None:
+    profile = await LocalAccounts.profile_of(args.id)
+    if profile is None:
+        _err("NOT_FOUND", f"User {args.id} not found", EXIT_NOT_FOUND)
+        return
+    _emit(_profile_dict(profile))
 
 
-async def _find_token(token_id: int) -> ApiToken | None:
-    return await ApiToken.find_one(token_id)
+async def _cmd_user_deactivate(args: argparse.Namespace) -> None:
+    if await LocalAccounts.find(args.id) is None:
+        _err("NOT_FOUND", f"User {args.id} not found", EXIT_NOT_FOUND)
+        return
+    await LocalAccounts.deactivate(args.id)
+    _emit({"deactivated": {"user_id": args.id}})
+
+
+async def _cmd_user_activate(args: argparse.Namespace) -> None:
+    try:
+        user = await LocalAccounts.activate(args.id)
+    except ScheduleManagerError as e:
+        _err("NOT_FOUND", str(e), EXIT_NOT_FOUND)
+        return
+    _emit({"activated": {"user_id": user.id}})
+
+
+async def _cmd_user_set_password(args: argparse.Namespace) -> None:
+    try:
+        user = await LocalAccounts.set_password(args.id, args.password)
+    except (ScheduleManagerError, ValueError) as e:
+        _err("VALIDATION_ERROR", str(e), EXIT_VALIDATION)
+        return
+    _emit({"password_set": {"user_id": user.id}})
+
+
+async def _cmd_token_issue(args: argparse.Namespace) -> None:
+    try:
+        scopes = ScopeVocabulary.normalise(
+            ScopeVocabulary.from_csv(args.scope) or SCOPES
+        )
+        issued = await LocalAccounts.issue_token(
+            args.user, scopes, expires=args.expires
+        )
+    except (ScheduleManagerError, UsernameTaken, ValueError) as e:
+        _err("VALIDATION_ERROR", str(e), EXIT_VALIDATION)
+        return
+    _emit(
+        {
+            "user_id": issued.user_id,
+            "token_id": issued.token_id,
+            "token": issued.token,
+            "scopes": sorted(issued.scopes),
+            "expires_at": (
+                issued.expires_at.isoformat() if issued.expires_at else None
+            ),
+            "token_notice": "shown once; only its SHA-256 digest is stored",
+        }
+    )
+
+
+async def _cmd_token_revoke(args: argparse.Namespace) -> None:
+    changed = await LocalAccounts.revoke_token(
+        token_id=args.token_id, token=args.token
+    )
+    if not changed:
+        _err("NOT_FOUND", "no token matched", EXIT_NOT_FOUND)
+        return
+    _emit({"revoked": changed})
+
+
+async def _cmd_token_list(args: argparse.Namespace) -> None:
+    rows = await LocalAccounts.list_tokens(args.user)
+    items = [
+        {
+            "id": row.id,
+            "user_id": row.user_id,
+            "scopes": sorted((row.scopes or "").split()),
+            "token_hash_prefix": (row.token_hash or "")[:8],
+            "revoked": row.revoked_at is not None,
+            "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+        }
+        for row in rows
+    ]
+    _emit({"items": items, "total": len(items)})
 
 
 # ── Describe ─────────────────────────────────────────────────────────────────
@@ -497,12 +532,13 @@ def _describe() -> None:
         "output_format": "JSON envelope: {\"status\": \"ok\"|\"error\", \"data\": ..., \"error\": ...}",
         "authentication": {
             "identity_system": get_identity_config().system,
-            "how": "Business commands require a bearer token via --token, SCHEDULE_TOKEN, or "
-                   "SCHEDULE_TOKEN_FILE. Remote MCP clients send the same token in the "
-                   "Authorization header. Management commands ('user', 'token') are exempt: they "
-                   "provision and revoke credentials, and are authorised by local access to the "
-                   "database rather than by a token. They exist only under "
-                   "SCHEDULE_IDENTITY_SYSTEM=local.",
+            "how": "Business commands require a bearer token via --token, "
+                   "RHOSOCIAL_SCHEDULE_TOKEN, or RHOSOCIAL_SCHEDULE_TOKEN_FILE. "
+                   "Remote MCP clients send the same token in the Authorization "
+                   "header. Management commands ('user', 'token') are exempt: they "
+                   "edit rhosocial.user rows and are authorised by local access to "
+                   "the database rather than by a token. They exist only under "
+                   "RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM=local.",
             "scope": "Tokens resolve to exactly one user. Every command sees only that user's schedules; "
                      "another user's id reads as NOT_FOUND rather than FORBIDDEN, so ids cannot be probed.",
             "whoami": "Run 'whoami' to see the current user.",
@@ -513,11 +549,11 @@ def _describe() -> None:
             "2": "argument error",
             "20": "resource not found (including another user's schedule)",
             "40": "validation error",
-            "41": "unauthenticated (missing, unknown, revoked, or expired token)",
-            "42": "forbidden (deactivated account)",
+            "41": "unauthenticated (missing, unknown, revoked, or expired token, disabled account)",
+            "42": "forbidden (identity mode refuses the command)",
         },
         "global_options": {
-            "--token": "Bearer token. Defaults to $SCHEDULE_TOKEN, then $SCHEDULE_TOKEN_FILE.",
+            "--token": "Bearer token. Defaults to $RHOSOCIAL_SCHEDULE_TOKEN, then $RHOSOCIAL_SCHEDULE_TOKEN_FILE.",
             "--human": "Output human-readable text instead of JSON",
             "--describe": "Show this schema",
             "--help": "Show help",
@@ -611,54 +647,67 @@ def _describe() -> None:
                 },
                 "examples": ["schedule-manager search --keyword deadline"],
             },
-            "user open": {
-                "description": "Management: create an account and issue its first token. Prints the plaintext token once.",
+            "user create": {
+                "description": "Management: create an account with a login name and a password",
                 "params": {
                     "username": {"type": "string", "required": True},
-                    "scope": {"type": "string", "required": False, "description": f"Comma-separated; one of {', '.join(SCOPES)}"},
-                    "label": {"type": "string", "required": False},
+                    "password": {"type": "string", "required": True},
+                    "email": {"type": "string", "required": False, "description": "Defaults to <username>@users.local"},
+                    "display_name": {"type": "string", "required": False},
                 },
-                "examples": ["schedule-manager user open --username alice"],
+                "examples": ["schedule-manager user create --username alice --password '...'"],
             },
-            "user close": {
-                "description": "Management: deactivate an account and revoke all of its tokens. Schedules are kept but become unreachable.",
+            "user list": {
+                "description": "Management: list accounts (no credential is ever printed)",
+                "params": {},
+                "examples": ["schedule-manager user list"],
+            },
+            "user show": {
+                "description": "Management: one account's profile and status",
+                "params": {"id": {"type": "integer", "required": True}},
+                "examples": ["schedule-manager user show --id 1"],
+            },
+            "user deactivate": {
+                "description": "Management: disable sign-in, retire sessions and revoke every token. Schedules are kept.",
+                "params": {"id": {"type": "integer", "required": True}},
+                "examples": ["schedule-manager user deactivate --id 1"],
+            },
+            "user activate": {
+                "description": "Management: re-enable sign-in for a disabled account",
+                "params": {"id": {"type": "integer", "required": True}},
+                "examples": ["schedule-manager user activate --id 1"],
+            },
+            "user set-password": {
+                "description": "Management: rotate the password; every outstanding session cookie stops working",
                 "params": {
-                    "id": {
-                        "type": "string",
-                        "required": True,
-                        "description": "User id (opaque text key)",
-                    },
+                    "id": {"type": "integer", "required": True},
+                    "password": {"type": "string", "required": True},
                 },
-                "examples": ["schedule-manager user close --id 0f0e5b1e"],
+                "examples": ["schedule-manager user set-password --id 1 --password '...'"],
             },
             "token issue": {
-                "description": "Management: mint an extra token for a user",
+                "description": "Management: mint an opaque token for an account. Prints it once.",
                 "params": {
-                    "id": {
-                        "type": "string",
-                        "required": True,
-                        "description": "User id (opaque text key)",
-                    },
-                    "scope": {"type": "string", "required": False},
-                    "label": {"type": "string", "required": False},
+                    "user": {"type": "integer", "required": True},
+                    "scope": {"type": "string", "required": False, "description": f"Comma-separated; one of {', '.join(SCOPES)}"},
+                    "expires": {"type": "string", "required": False, "description": "30m, 12h, 7d, 4w, or an ISO-8601 instant"},
                 },
-                "examples": ["schedule-manager token issue --id 0f0e5b1e --label laptop"],
+                "examples": ["schedule-manager token issue --user 1 --scope schedule.schedules:read --expires 7d"],
             },
             "token revoke": {
-                "description": "Management: revoke a token by id",
-                "params": {"token_id": {"type": "integer", "required": True}},
+                "description": "Management: revoke a token by row id or by its raw value",
+                "params": {
+                    "token_id": {"type": "integer", "required": False},
+                    "token": {"type": "string", "required": False},
+                },
                 "examples": ["schedule-manager token revoke --token-id 3"],
             },
             "token list": {
-                "description": "Management: list tokens. Shows only the first 8 hex characters of each digest, never a token.",
+                "description": "Management: list token rows. Shows only the first 8 hex characters of each digest.",
                 "params": {
-                    "id": {
-                        "type": "string",
-                        "required": False,
-                        "description": "Restrict to one user",
-                    },
+                    "user": {"type": "integer", "required": False, "description": "Restrict to one account"},
                 },
-                "examples": ["schedule-manager token list --id 0f0e5b1e"],
+                "examples": ["schedule-manager token list --user 1"],
             },
         },
     }
@@ -674,18 +723,20 @@ def _build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="schedule-manager",
-        description="Schedule management CLI for LLM tool calling. Default output is JSON. Every command requires a bearer token.",
+        description="Schedule management CLI for LLM tool calling. Default output is JSON. Business commands require a bearer token.",
         epilog="Examples:\n"
                "  schedule-manager whoami\n"
                "  schedule-manager create --title 'Team standup' --priority 3\n"
                "  schedule-manager list --status pending --sort-by priority\n"
                "  schedule-manager search --keyword deadline\n"
+               "  schedule-manager user create --username alice --password '...'\n"
+               "  schedule-manager token issue --user 1 --expires 7d\n"
                "  schedule-manager --describe\n",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--human", action="store_true", help="Output human-readable text")
     parser.add_argument("--describe", action="store_true", help="Output machine-readable JSON schema and exit")
-    parser.add_argument("--token", help="Bearer token. Falls back to $SCHEDULE_TOKEN then $SCHEDULE_TOKEN_FILE.")
+    parser.add_argument("--token", help="Bearer token. Falls back to $RHOSOCIAL_SCHEDULE_TOKEN then $RHOSOCIAL_SCHEDULE_TOKEN_FILE.")
 
     sub = parser.add_subparsers(dest="command")
 
@@ -746,34 +797,52 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_search.set_defaults(func=_cmd_search)
 
-    p_user = sub.add_parser("user", help="Management: account lifecycle")
+    p_user = sub.add_parser("user", help="Management: accounts in rhosocial.user")
     user_sub = p_user.add_subparsers(dest="user_command")
 
-    p_uopen = user_sub.add_parser("open", help="Create an account and issue its first token")
-    p_uopen.add_argument("--username", required=True)
-    p_uopen.add_argument("--scope", help=f"Comma-separated; one of {', '.join(SCOPES)}")
-    p_uopen.add_argument("--label")
-    p_uopen.set_defaults(func=_cmd_user_open)
+    p_ucreate = user_sub.add_parser("create", help="Create an account with a password")
+    p_ucreate.add_argument("--username", required=True)
+    p_ucreate.add_argument("--password", required=True)
+    p_ucreate.add_argument("--email")
+    p_ucreate.add_argument("--display-name")
+    p_ucreate.set_defaults(func=_cmd_user_create)
 
-    p_uclose = user_sub.add_parser("close", help="Deactivate an account and revoke its tokens")
-    p_uclose.add_argument("--id", type=str, required=True, help="User id (opaque text key)")
-    p_uclose.set_defaults(func=_cmd_user_close)
+    p_ulist = user_sub.add_parser("list", help="List accounts")
+    p_ulist.set_defaults(func=_cmd_user_list)
 
-    p_token = sub.add_parser("token", help="Management: token lifecycle")
+    p_ushow = user_sub.add_parser("show", help="Show one account")
+    p_ushow.add_argument("--id", type=str, required=True, help="User id (integer key)")
+    p_ushow.set_defaults(func=_cmd_user_show)
+
+    p_udeact = user_sub.add_parser("deactivate", help="Disable sign-in and revoke every token")
+    p_udeact.add_argument("--id", type=str, required=True, help="User id (integer key)")
+    p_udeact.set_defaults(func=_cmd_user_deactivate)
+
+    p_uact = user_sub.add_parser("activate", help="Re-enable sign-in")
+    p_uact.add_argument("--id", type=str, required=True, help="User id (integer key)")
+    p_uact.set_defaults(func=_cmd_user_activate)
+
+    p_upass = user_sub.add_parser("set-password", help="Rotate an account's password")
+    p_upass.add_argument("--id", type=str, required=True, help="User id (integer key)")
+    p_upass.add_argument("--password", required=True)
+    p_upass.set_defaults(func=_cmd_user_set_password)
+
+    p_token = sub.add_parser("token", help="Management: opaque MCP credentials")
     token_sub = p_token.add_subparsers(dest="token_command")
 
-    p_tissue = token_sub.add_parser("issue", help="Mint an extra token")
-    p_tissue.add_argument("--id", type=str, required=True, help="User id (opaque text key)")
+    p_tissue = token_sub.add_parser("issue", help="Mint a token for an account")
+    p_tissue.add_argument("--user", type=str, required=True, help="User id (integer key)")
     p_tissue.add_argument("--scope", help=f"Comma-separated; one of {', '.join(SCOPES)}")
-    p_tissue.add_argument("--label")
+    p_tissue.add_argument("--expires", help="30m, 12h, 7d, 4w, or an ISO-8601 instant")
     p_tissue.set_defaults(func=_cmd_token_issue)
 
     p_trevoke = token_sub.add_parser("revoke", help="Revoke a token")
-    p_trevoke.add_argument("--token-id", type=int, required=True)
+    p_trevoke.add_argument("--token-id", type=int)
+    p_trevoke.add_argument("--token")
     p_trevoke.set_defaults(func=_cmd_token_revoke)
 
     p_tlist = token_sub.add_parser("list", help="List tokens (digests only)")
-    p_tlist.add_argument("--id", type=str, help="Restrict to one user")
+    p_tlist.add_argument("--user", type=str, help="Restrict to one account")
     p_tlist.set_defaults(func=_cmd_token_list)
 
     return parser
@@ -794,16 +863,16 @@ async def _run(args: argparse.Namespace) -> None:
             )
     _ARGS.__dict__.update(vars(args))
     if args.command in MANAGEMENT_COMMANDS and get_identity_config().is_agentplane:
-        # These commands provision and revoke credentials in *this* service's
-        # own token table, which only exists under the standalone identity
-        # system. Refusing here rather than failing later keeps the message
-        # about the deployment instead of about a missing table.
+        # These commands edit accounts and credentials in rhosocial.user, which
+        # exist only under the standalone identity system.  Refusing here rather
+        # than failing later keeps the message about the deployment instead of
+        # about a missing table.
         _err(
             "IDENTITY_MODE",
-            "'user' and 'token' manage this service's own accounts, which exist "
-            "only under SCHEDULE_IDENTITY_SYSTEM=local. Accounts and tokens "
-            "come from the central identity system when it is 'agentplane'.",
-            EXIT_GENERAL,
+            "'user' and 'token' manage local accounts, which exist only under "
+            "RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM=local. Accounts and tokens come "
+            "from the central identity system when it is 'agentplane'.",
+            EXIT_FORBIDDEN,
         )
     pool = await _init(args)
     if pool is None:

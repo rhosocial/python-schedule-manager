@@ -1,4 +1,4 @@
-"""Exception types shared by the CLI, the MCP server, and the model layer."""
+"""Exception types shared by the CLI, the MCP server, and the management layer."""
 
 from __future__ import annotations
 
@@ -10,14 +10,28 @@ class ScheduleManagerError(Exception):
 class Unauthenticated(ScheduleManagerError):
     """No usable identity in the current context.
 
-    Raised when no verified token is present, or the token does not resolve to
-    a user. Never fall back to a default identity.
+    Raised when no verified credential is present, or the credential does not
+    resolve to an account that may use this service.  Never fall back to a
+    default identity.
     """
 
 
 class AccountClosed(ScheduleManagerError):
-    """The owning user exists but is deactivated (``is_active = false``)."""
+    """The account exists but may not authenticate.
+
+    Under ``local`` that is ``user_infos.status`` not ``active``; under a
+    central issuer it is a token whose subject the deployment no longer
+    accepts.
+    """
 
 
 class UsernameTaken(ScheduleManagerError):
     """Account creation collided with an existing username."""
+
+
+__all__ = [
+    "AccountClosed",
+    "ScheduleManagerError",
+    "Unauthenticated",
+    "UsernameTaken",
+]

@@ -60,7 +60,7 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 # `psycopg[binary]` bundles libpq, so no libpq-dev and no postgresql-client are
 # needed here — the image carries no database tooling at all.
 COPY --from=builder /wheels /wheels
-RUN pip install --no-index --find-links=/wheels schedule-manager \
+RUN pip install --no-index --find-links=/wheels "schedule-manager[web]" \
     && rm -rf /wheels
 
 # Unprivileged: the server holds the database credentials and serves

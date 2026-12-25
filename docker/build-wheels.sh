@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Build the two ORM wheels the image installs, into wheels/.
-#
-# They exist because PyPI lags the release branches by one version: the project
-# declares `rhosocial-activerecord>=1.0.0.dev0`, so a plain `pip install .` takes
-# dev29 / dev16 while the venv being developed against is an editable checkout of
-# dev30 / dev17. The image would then run different ORM code than the tests.
+# The two ORM wheels the image installs, plus the identity library and the shared
+# design system the standalone sign-in page renders through.  They are built here
+# because PyPI lags the release branches by one version (dev30 / dev17 vs dev29 /
+# dev16), and the identity library / webui packages are sibling sources rather
+# than published artifacts.  A wheel built from the index alone would run
+# different code than the tests were written against.
 #
 # The build is run against a copy on a native filesystem on purpose. Both ORM
 # repositories sit on a Windows drive mount here, where setuptools' package
@@ -18,7 +18,7 @@ WHEEL_DIR="$PROJECT_ROOT/wheels"
 STAGE="${TMPDIR:-/tmp}/schedule-manager-wheels.$$"
 INDEX="${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}"
 
-PACKAGES=(python-activerecord python-activerecord-postgres)
+PACKAGES=(python-activerecord python-activerecord-postgres python-user agentplane-webui)
 
 cleanup() { rm -rf "$STAGE"; }
 trap cleanup EXIT

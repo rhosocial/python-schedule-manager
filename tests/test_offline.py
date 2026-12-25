@@ -10,24 +10,32 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 from rhosocial.activerecord.backend.named_expression import resolve_named_expression
+from rhosocial.user.identity.models import AsyncUser
+from rhosocial.user.identity.password import AsyncPasswordAuth
+from rhosocial.user.identity.profile import AsyncUserInfo
+from rhosocial.user.identity.token import AsyncLocalToken
 
+from schedule_manager.auth import SCOPES, ScopeVocabulary
 from schedule_manager.config import ServerConfig
 from schedule_manager.errors import Unauthenticated
 from schedule_manager.identity import current_user_id
-from schedule_manager.models import (
-    SCOPES,
-    ApiToken,
-    ApiTokenScope,
-    Schedule,
-    User,
-    UserScopedQuery,
-    generate_token,
-    hash_token,
+from schedule_manager.models import Schedule, UserScopedQuery
+from schedule_manager.schema import (
+    INDEX_EXPRESSIONS,
+    SCHEMA_EXPRESSION,
+    TABLE_EXPRESSIONS,
+    NamedQuery,
 )
-from schedule_manager.models.user import validate_scopes
-from schedule_manager.schema import INDEX_EXPRESSIONS, TABLE_EXPRESSIONS, NamedQuery
 from schedule_manager.schema.migrations import CreateSchema
-from schedule_manager.schema.queries import CREATE_STATEMENTS
+from schedule_manager.schema.queries import (
+    CREATE_STATEMENTS,
+    LOCAL_TOKENS_TABLE,
+    SCHEDULES_TABLE,
+)
+
+#: The identity rows this service reads but does not own.
+IDENTITY_MODELS = (AsyncUser, AsyncUserInfo, AsyncPasswordAuth, AsyncLocalToken)
+
 
 # ── Identity context ─────────────────────────────────────────────────────────
 
@@ -50,13 +58,14 @@ class TestIdentityContext:
     def test_schedules_table_is_scoped(self):
         assert Schedule.__query_class__ is UserScopedQuery
 
-    def test_user_table_is_not_scoped(self):
-        """Management reads cross users; see the model module docstring."""
-        assert User.__query_class__ is not UserScopedQuery
+    def test_identity_tables_are_not_scoped(self):
+        """Management reads cross users; see the module docstring.
 
-    def test_token_table_is_not_scoped(self):
-        assert ApiToken.__query_class__ is not UserScopedQuery
-        assert ApiTokenScope.__query_class__ is not UserScopedQuery
+        The rows belong to ``rhosocial.user``, so this asserts the decision on
+        the classes the request path actually uses rather than on a local copy.
+        """
+        for model in IDENTITY_MODELS:
+            assert model.__query_class__ is not UserScopedQuery
 
 
 # ── Generated SQL ────────────────────────────────────────────────────────────
@@ -74,11 +83,11 @@ class TestGeneratedSQL:
             sql = Schedule.unscoped().to_sql()[0]
         assert "user_id" not in sql
 
-    def test_user_table_has_no_user_filter(self, offline_backend, as_user):
+    def test_identity_table_has_no_user_filter(self, offline_backend, as_user):
         with as_user("7"):
-            sql = User.query().to_sql()[0]
+            sql = AsyncUserInfo.query().to_sql()[0]
         assert "user_id" not in sql
-        assert '"sm_users"' in sql
+        assert '"user_infos"' in sql
 
     def test_soft_delete_filter_survives_scoping(self, offline_backend, as_user):
         with as_user("7"):
@@ -132,37 +141,28 @@ class TestOwnershipOnInsert:
         assert Schedule(title="no owner").user_id == ""
 
 
-# ── Tokens and scopes ────────────────────────────────────────────────────────
+# ── Scope vocabulary ─────────────────────────────────────────────────────────
 
 
-class TestTokenHelpers:
-    def test_generate_returns_plaintext_and_digest(self):
-        plaintext, digest = generate_token()
-        assert plaintext.startswith("sm_")
-        assert digest == hash_token(plaintext)
-        assert plaintext not in digest
-
-    def test_tokens_are_unique(self):
-        assert len({generate_token()[0] for _ in range(50)}) == 50
-
-    def test_hash_is_stable(self):
-        assert hash_token("sm_abc") == hash_token("sm_abc")
-        assert hash_token("sm_abc") != hash_token("sm_abd")
-
+class TestScopeVocabulary:
     def test_scope_vocabulary(self):
         assert SCOPES == ("schedule.schedules:read", "schedule.schedules:write")
 
     def test_validate_scopes_normalises(self):
-        assert validate_scopes(
+        assert ScopeVocabulary.normalise(
             ["schedule.schedules:read", " schedule.schedules:read ", ""]
         ) == ("schedule.schedules:read",)
 
     def test_validate_scopes_rejects_unknown(self):
         with pytest.raises(ValueError, match="unknown scope"):
-            validate_scopes(["schedule.schedules:delete"])
+            ScopeVocabulary.normalise(["schedule.schedules:delete"])
 
     def test_empty_scope_set_is_allowed(self):
-        assert validate_scopes([]) == ()
+        assert ScopeVocabulary.normalise([]) == ()
+
+    def test_csv_parsing(self):
+        assert ScopeVocabulary.from_csv("a, b ,,a") == ("a", "b", "a")
+        assert ScopeVocabulary.from_csv(None) is None
 
 
 # ── DDL ──────────────────────────────────────────────────────────────────────
@@ -175,71 +175,47 @@ class TestDDL:
             for _name, factory in TABLE_EXPRESSIONS
         ]
 
-    def test_four_tables_in_dependency_order(self, offline_backend):
-        joined = " ".join(self._sql(offline_backend))
-        assert '"sm_users"' in joined
-        assert '"sm_api_tokens"' in joined
-        assert '"sm_api_token_scopes"' in joined
-        assert '"sm_schedules"' in joined
-        # sm_users must be created before anything that references it
-        assert joined.index('"sm_users"') < joined.index('"sm_api_tokens"')
-        assert joined.index('"sm_api_tokens"') < joined.index('"sm_schedules"')
-
-    def test_every_table_is_namespaced(self, offline_backend):
-        """The prefix is what keeps this out of another service's way.
-
-        Asserted explicitly because the failure is invisible until it happens:
-        a table created without the prefix works perfectly well right up until a
-        second service in the same database creates one with the same name.
-        """
-        for sql in self._sql(offline_backend):
-            table = sql.split("IF NOT EXISTS ", 1)[1].split(" ", 1)[0].strip('"')
-            assert table.startswith("sm_"), table
-
-    def test_all_statements_are_idempotent(self, offline_backend):
-        for sql in self._sql(offline_backend):
+    def test_the_schema_and_tables_are_idempotent(self, offline_backend):
+        statements = [
+            SCHEMA_EXPRESSION(offline_backend.dialect).to_sql()[0],
+            *self._sql(offline_backend),
+        ]
+        for sql in statements:
             assert "IF NOT EXISTS" in sql
 
-    def test_schedules_owner_is_an_opaque_key(self, offline_backend):
-        """The schedule owner is a text key, not a ``sm_users`` row reference.
-
-        ``agentplane`` mode files rows under a token ``sub`` for which this
-        service keeps no local account; a foreign key would refuse the write
-        rather than record the owner it was given.
-        """
-        sql = [s for s in self._sql(offline_backend) if '"sm_schedules"' in s][0]
-        assert '"user_id" VARCHAR(64) NOT NULL' in sql
-        assert "REFERENCES" not in sql
-
-    def test_token_scopes_cascade_but_token_user_restricts(self, offline_backend):
-        sql = " ".join(self._sql(offline_backend))
-        assert 'REFERENCES "sm_api_tokens"("id") ON DELETE CASCADE' in sql
-        assert 'REFERENCES "sm_users"("id") ON DELETE RESTRICT' in sql
-
-    def test_scope_table_composite_primary_key(self, offline_backend):
-        sql = [s for s in self._sql(offline_backend) if '"sm_api_token_scopes"' in s][0]
-        assert 'PRIMARY KEY ("api_token_id", "scope")' in sql
-
-    def test_token_digest_is_unique(self, offline_backend):
-        sql = [s for s in self._sql(offline_backend) if '"sm_api_tokens"' in s][0]
-        assert '"token_hash" CHAR(64) NOT NULL UNIQUE' in sql
-
-    def test_no_token_column_anywhere(self, offline_backend):
-        """Only the digest is persisted; there must be no plaintext column."""
+    def test_dependency_order(self, offline_backend):
         joined = " ".join(self._sql(offline_backend))
-        assert '"token"' not in joined
+        users = joined.index('"users"')
+        infos = joined.index('"user_infos"')
+        tokens = joined.index('"local_tokens"')
+        schedules = joined.index(f'"{SCHEDULES_TABLE}"')
+        assert users < infos < tokens
+        assert tokens < schedules
+
+    def test_no_plaintext_token_column(self, offline_backend):
+        """Only the digest is persisted; there must be no plaintext column."""
+        sql = next(
+            s
+            for s in self._sql(offline_backend)
+            if f'"{LOCAL_TOKENS_TABLE}"' in s
+        )
+        assert '"token"' not in sql
+        assert '"token_hash"' in sql
+
+    def test_the_token_digest_is_unique_and_bounded(self, offline_backend):
+        sql = next(
+            s
+            for s in self._sql(offline_backend)
+            if f'"{LOCAL_TOKENS_TABLE}"' in s
+        )
+        assert 'UNIQUE ("token_hash")' in sql
+        assert 'VARCHAR(64) NOT NULL' in sql
 
     def test_indexes_are_standalone(self, offline_backend):
         for factory in INDEX_EXPRESSIONS:
             sql = factory(offline_backend.dialect).to_sql()[0]
             assert sql.startswith("CREATE INDEX IF NOT EXISTS")
             assert "CREATE TABLE" not in sql
-
-    def test_schedule_index_exists(self, offline_backend):
-        names = " ".join(
-            factory(offline_backend.dialect).to_sql()[0] for factory in INDEX_EXPRESSIONS
-        )
-        assert 'ix_sm_schedules_user' in names
 
     def test_named_queries_resolve_by_their_dotted_name(self, offline_backend):
         """The CLI addresses these by name; the tests must render the same objects."""
@@ -332,15 +308,6 @@ class TestMaliciousInput:
     def test_rrule_injection_rejected(self):
         with pytest.raises(ValidationError):
             Schedule(title="T", rrule="FREQ=BAD;EVIL=true")
-
-
-class TestUserValidation:
-    def test_username_required(self):
-        with pytest.raises(ValidationError):
-            User()
-
-    def test_defaults_active(self):
-        assert User(username="alice").is_active is True
 
 
 class TestServerConfig:

@@ -7,33 +7,47 @@ Two database modes, deliberately separate:
   the isolation contract can be asserted without a database.
 * **live** — a real PostgreSQL connection.  Skipped, not failed, when the host is
   unreachable, so the offline suite stays runnable anywhere.
+
+The standalone identity flow is exercised end to end on an in-memory SQLite
+database (``tests/test_local_identity.py``): it is a *test* backend, not a
+deployment one — ``rhosocial-activerecord-postgres`` remains the only supported
+production backend — but it lets the library's real password, session and token
+code run without a network.
 """
 
 from __future__ import annotations
 
-import socket
-from typing import AsyncIterator, Iterator
+import os
 
 import pytest
 from rhosocial.activerecord.backend.impl.postgres.backend import AsyncPostgresBackend
 from rhosocial.activerecord.backend.impl.postgres.config import PostgresConnectionConfig
+from rhosocial.user.identity.models import AsyncUser
+from rhosocial.user.identity.password import AsyncPasswordAuth
+from rhosocial.user.identity.profile import AsyncUserInfo
+from rhosocial.user.identity.token import AsyncLocalToken
 
 from schedule_manager.config import get_db_config
-from schedule_manager.models import ApiToken, ApiTokenScope, Schedule, User
+from schedule_manager.models import Schedule
 
-import os
-
-os.environ.setdefault("SCHEDULE_POOL_MIN", "0")
+#: A session secret the whole offline suite shares: the standalone assembly
+#: builds its sign-in surface on first use, so a test that drives the app needs
+#: one configured.  Never a deployment value — tests only.
+os.environ.setdefault(
+    "RHOSOCIAL_SCHEDULE_LOGIN_SESSION_SECRET", "offline-test-session-secret"
+)
+os.environ.setdefault("RHOSOCIAL_SCHEDULE_POOL_MIN", "0")
 
 FAKE_CONNECTION = PostgresConnectionConfig(
     host="127.0.0.1", port=1, database="offline", username="offline", password="offline"
 )
 
-MODELS = (Schedule, User, ApiToken, ApiTokenScope)
+#: This service's own row plus the identity rows it reads on the request path.
+MODELS = (Schedule, AsyncUser, AsyncUserInfo, AsyncPasswordAuth, AsyncLocalToken)
 
 
 @pytest.fixture
-def offline_backend() -> Iterator[AsyncPostgresBackend]:
+def offline_backend() -> AsyncPostgresBackend:
     """A dialect-only backend, attached for the duration of one test."""
     backend = AsyncPostgresBackend(connection_config=FAKE_CONNECTION)
     backend.dialect._version = (16, 0, 0)
@@ -48,6 +62,8 @@ def offline_backend() -> Iterator[AsyncPostgresBackend]:
 
 
 def _reachable(host: str, port: int, timeout: float = 3.0) -> bool:
+    import socket
+
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -57,14 +73,25 @@ def _reachable(host: str, port: int, timeout: float = 3.0) -> bool:
 
 @pytest.fixture(scope="session")
 def db_config() -> PostgresConnectionConfig:
-    config = get_db_config()
+    """A live PostgreSQL connection, or a skip.
+
+    Missing configuration is a skip too: the offline suite must stay runnable
+    anywhere, and a checkout without database credentials is the normal case
+    for a reader who only wants the contract tests.
+    """
+    from rhosocial.activerecord.backend.errors import DatabaseError
+
+    try:
+        config = get_db_config()
+    except DatabaseError as exc:
+        pytest.skip(f"no PostgreSQL configuration: {exc}")
     if not _reachable(config.host, config.port):
         pytest.skip(f"PostgreSQL at {config.host}:{config.port} is unreachable")
     return config
 
 
 @pytest.fixture
-async def tables(db_config) -> AsyncIterator[AsyncPostgresBackend]:
+async def tables(db_config):
     """Create every table for one test, then drop them, on a pooled connection.
 
     Drops before creating, not just after: a table left over from an earlier
@@ -89,18 +116,26 @@ async def tables(db_config) -> AsyncIterator[AsyncPostgresBackend]:
 
 @pytest.fixture
 def as_user():
-    """Bind an identity for one test: ``with as_user("5"): ...``."""
-    from contextlib import contextmanager
+    """Bind an identity for one test: ``with as_user("5"): ...``.
 
-    from rhosocial.agentplane.security import Principal
+    A text owner key, which is what both identity systems produce: a console
+    ``sub`` or a local user id rendered as text.
+    """
+    from contextlib import contextmanager
 
     from schedule_manager.identity import reset_cli_identity, set_cli_principal
 
+    class _Principal:
+        def __init__(self, subject: str) -> None:
+            self.subject = subject
+            self.scopes = frozenset()
+            self.claims = {}
+            self.client_id = "self"
+            self.expires_at = None
+
     @contextmanager
-    def _bind(user_id: str):
-        tokens = set_cli_principal(
-            Principal(central_user_id=str(user_id)), "sm_test"
-        )
+    def _bind(user_id):
+        tokens = set_cli_principal(_Principal(str(user_id)), "local-test")
         try:
             yield user_id
         finally:

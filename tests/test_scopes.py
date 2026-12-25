@@ -1,4 +1,4 @@
-"""The MCP HTTP surface: 401, per-tool 403, discovery, probes, body limit.
+﻿"""The MCP HTTP surface: 401, per-tool 403, discovery, probes, body limit.
 
 No database and no HTTP server: the application object is driven with a
 synthetic ASGI scope, which is enough to see the status code and the challenge
@@ -7,7 +7,7 @@ call has to be an HTTP 403 with a ``WWW-Authenticate`` header, because that is
 the only thing a client can act on.  A tool that raised would produce a
 JSON-RPC error under a 200 and the client would report a protocol failure.
 
-The document and the gate come from agentplane's ``build_mcp_app`` — this
+The document and the gate come from agentplane's ``build_mcp_app`` 鈥?this
 service only adds its own anonymous endpoints (manifest, probes) around it.  So
 the assertions below are on the composed application, not on a local
 re-implementation: a test that passed against a private copy of the gate would
@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from rhosocial.agentplane.security import Principal
 
-from schedule_manager.auth import MCP_TOOL_SCOPES, TOOL_SCOPES
+from schedule_manager.auth import MCP_TOOL_SCOPES, SCOPES, TOOL_SCOPES
 from schedule_manager.config import IdentityConfig, ServerConfig
 from schedule_manager.manifest import AppManifest, ScheduleManifest
 from schedule_manager.mcp_server import (
@@ -36,7 +36,6 @@ from schedule_manager.mcp_server import (
     _Assembly,
     build_asgi_app,
 )
-from schedule_manager.models import SCOPES
 
 READ = "schedule.schedules:read"
 WRITE = "schedule.schedules:write"
@@ -145,6 +144,12 @@ class _FixedSource:
         self.calls += 1
         return self._principals.get(token)
 
+    async def verify_token(self, token: str):
+        """The SDK's dialect, through the shared resolver (a test stand-in)."""
+        from rhosocial.agentplane.security.verifier import resolve_for_sdk
+
+        return await resolve_for_sdk(self, token)
+
 
 def _assembly(
     identity: IdentityConfig | None = None,
@@ -154,7 +159,7 @@ def _assembly(
     return _Assembly(identity, server, source=source)
 
 
-# ── No credential ────────────────────────────────────────────────────────────
+# 鈹€鈹€ No credential 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 async def test_no_token_is_401_with_a_challenge():
@@ -188,7 +193,7 @@ async def test_malformed_bodies_do_not_raise_inside_the_auth_path():
         assert response.status not in (500, 403), payload
 
 
-# ── Scope table ──────────────────────────────────────────────────────────────
+# 鈹€鈹€ Scope table 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 @pytest.mark.parametrize("tool", TOOLS)
@@ -227,7 +232,7 @@ def test_the_assembly_declares_every_tool_including_whoami():
     assert set(config.scopes_supported) <= set(SCOPES)
 
 
-# ── The gate comes from the assembly ─────────────────────────────────────────
+# 鈹€鈹€ The gate comes from the assembly 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 class _Recorder:
@@ -248,7 +253,7 @@ def _gate(assembly):
     The 403 path is answerable without dispatch, but the *allowed* path is not:
     below the gate sits the SDK's session manager, which needs a running
     lifespan.  Driving the gate over a recorder is what lets the positive case
-    be asserted — "delegated" is the observable, and it is the gate's job.
+    be asserted 鈥?"delegated" is the observable, and it is the gate's job.
     """
     from rhosocial.agentplane.shell.mcp.middleware import ScopeEnforcement
 
@@ -266,7 +271,7 @@ def _gate(assembly):
 
 async def test_an_under_scoped_tool_call_is_403_with_the_scope_challenge():
     """A read-only credential may read and must be refused a write, with a 403
-    naming the scope — not an all-or-nothing refusal of every tool."""
+    naming the scope 鈥?not an all-or-nothing refusal of every tool."""
     source = _FixedSource({"tok-read": Principal(subject="sub-a", scopes=frozenset({READ}))})
     app = _assembly(CONSOLE, CONSOLE_SERVER, source=source).app()
 
@@ -317,7 +322,7 @@ async def test_an_unknown_tool_name_is_403_not_deferred():
     assert response.status == 403
 
 
-# ── The credential hand-off ──────────────────────────────────────────────────
+# 鈹€鈹€ The credential hand-off 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 async def test_the_sdk_verifier_consumes_the_gates_resolution():
@@ -334,10 +339,10 @@ async def test_the_sdk_verifier_consumes_the_gates_resolution():
         take_verified,
     )
 
-    from schedule_manager.credentials import CredentialSources
+    from schedule_manager.credentials import PooledSource
 
     source = _FixedSource({})
-    verifier = CredentialSources.sdk_verifier(source)
+    verifier = PooledSource(source, pool=lambda: None, connection=lambda _p: None)
 
     assert take_verified("sm_a") is None
     record = AccessToken(
@@ -356,7 +361,7 @@ async def test_the_sdk_verifier_consumes_the_gates_resolution():
         clear_verified(reset)
 
 
-# ── Unauthenticated endpoints ────────────────────────────────────────────────
+# 鈹€鈹€ Unauthenticated endpoints 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 async def _get(path: str, app=None):
@@ -389,7 +394,13 @@ async def test_console_mode_promises_the_shared_issuer_and_full_vocabulary():
         raise AssertionError("discovery must not fetch the JWKS")
 
     cache = AsyncJwksCache(CONSOLE.jwks_uri, fetch=_unreachable)
-    source = CredentialSources.from_identity(CONSOLE, jwks=cache)
+    source = CredentialSources.from_identity(
+        CONSOLE,
+        resource=CONSOLE.resource,
+        pool=lambda: None,
+        connection=lambda _p: None,
+        jwks=cache,
+    )
     capture = await _get(
         PRM_PATH, app=_assembly(CONSOLE, CONSOLE_SERVER, source=source).app()
     )
@@ -510,7 +521,7 @@ async def test_healthz_stays_an_alias_of_readyz():
     assert capture.json()["status"] == "ok"
 
 
-# ── Body limits ──────────────────────────────────────────────────────────────
+# 鈹€鈹€ Body limits 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 async def test_oversized_body_is_refused_with_413():
@@ -550,3 +561,4 @@ async def test_without_a_pool_the_assembly_defers_entirely():
     # The SDK answers, and it answers 401 because the credential is unknown.
     assert capture.status in (401, 403, 500)
     assert capture.status != 413
+

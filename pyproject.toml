@@ -19,14 +19,37 @@ dependencies = [
     "rhosocial-activerecord>=1.0.0.dev30,<2.0.0",
     "rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0",
     "rhosocial-agentplane[mcp]>=1.0.0.dev1",
+    # Identity rows (users / user_infos / password_auths / local_tokens) and
+    # their verifiers come from the identity library; this service keeps none
+    # of its own.
+    "rhosocial-user>=1.0.0.dev1",
     "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
+# The standalone sign-in surface renders through FastAPI/Jinja2 and the shared
+# design system's stylesheets. ``rhosocial-webui`` is a sibling source and is
+# installed by local path in development (see the deployment notes); importing
+# the service without this extra still works until a local deployment builds
+# its sign-in page.
+web = [
+    "fastapi",
+    "jinja2>=3.1",
+    "babel>=2.12",
+    "rhosocial-webui",
+]
 test = [
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "pytest-cov>=5.0",
+    # The offline identity flow runs the library's real password/session/token
+    # code on an in-memory SQLite test backend and drives the ASGI apps with
+    # httpx.  PostgreSQL remains the only supported deployment backend.
+    "aiosqlite",
+    "httpx",
+    "fastapi",
+    "jinja2>=3.1",
+    "babel>=2.12",
 ]
 dev = [
     "black",
@@ -43,5 +66,11 @@ schedule-manager-mcp = "schedule_manager.mcp_server:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+# The sign-in page extends this host's base shell, so it must ship with the
+# package the same way the library ships its own login template.
+[tool.setuptools.package-data]
+schedule_manager = ["templates/*.html"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

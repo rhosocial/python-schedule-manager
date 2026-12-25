@@ -252,7 +252,9 @@ class TestEnvironmentNameShape:
             + settings.TOKEN_FIELDS
             + settings.SERVER_FIELDS
             + settings.IDENTITY_FIELDS
+            + settings.LOGIN_FIELDS
             + (
+                settings.DB_SCHEMA_FIELD,
                 settings.LOG_LEVEL_FIELD,
                 settings.POOL_MIN_FIELD,
                 settings.POOL_MAX_FIELD,

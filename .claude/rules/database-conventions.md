@@ -55,8 +55,8 @@ soft-delete filter.
 
 ## Forbidden Query Paths
 
-Do not read `sm_schedules`, `sm_users`, `sm_api_tokens` or
-`sm_api_token_scopes` through `CTEQuery`, `SetOperationQuery` or
+Do not read `sm_schedules` — nor `rhosocial.user`'s `users`, `user_infos`,
+`password_auths` or `local_tokens` — through `CTEQuery`, `SetOperationQuery` or
 `backend.execute`. They bypass
 `Model.query()` and are the only route that can miss the user filter. Raw SQL
 does not appear in application code at all: the schema is assembled in
@@ -121,12 +121,22 @@ through `named-expression <module>.<function>`. `schema/migrations.py` orders
 them, and `schema/__init__.py` exposes the same definitions to the tests through
 `resolve_named_expression`, so the schema is written down once.
 
+The identity tables are **not** defined here: `users`, `user_infos`,
+`password_auths` and `local_tokens` are published by
+`rhosocial.user.ddl.queries`, and each wrapper in `schema/queries.py` delegates
+to it with `schema=<the deployment's schema>`. That qualifies the table **and
+every table its foreign keys reference**, which is why the rendered statements
+contain `REFERENCES "<schema>"."users"("id")`. Repeating the column list here
+would be a second definition that drifts.
+
 There is no migration path. Every CREATE is `IF NOT EXISTS` and every DROP is
 `IF EXISTS`, and a database carrying an older shape is not upgraded in place.
 
 Indexes are standalone `CreateIndexStatement`s: PostgreSQL's planner suggests
-the split layout, and an inline index is refused on it. Index names are
-schema-global, so every one carries the `sm_` prefix.
+the split layout, and an inline index is refused on it. Identity index names
+come from the library's declarations (`idx_user_infos_status`,
+`idx_local_tokens_user`); this service's own index carries its table's `sm_`
+prefix (`ix_sm_schedules_user`).
 
 ## Backend Configuration
 

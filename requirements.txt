@@ -1,8 +1,18 @@
 mcp[cli]>=2.0
 python-dateutil>=2.9
 python-dotenv>=1.0
-rhosocial-activerecord>=1.0.0.dev0,<2.0.0
-rhosocial-activerecord-postgres>=1.0.0.dev0,<2.0.0
+rhosocial-activerecord>=1.0.0.dev30,<2.0.0
+rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0
+rhosocial-agentplane[mcp]>=1.0.0.dev1
+rhosocial-user>=1.0.0.dev1
+uvicorn>=0.30
+# Standalone sign-in page (optional at runtime; required for a local deployment)
+fastapi
+jinja2>=3.1
+babel>=2.12
+rhosocial-webui
 pytest>=8.0
 pytest-asyncio>=0.24
 pytest-cov>=5.0
+httpx
+aiosqlite

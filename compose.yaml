@@ -1,7 +1,8 @@
 # Local/container deployment: PostgreSQL, a one-shot schema job, and the server.
 #
 #   docker compose up -d --build
-#   docker compose run --rm app schedule-manager user open --username alice
+#   docker compose run --rm app schedule-manager user create --username alice --password '...'
+#   docker compose run --rm app schedule-manager token issue --user 1 --expires 7d
 #
 # The `migrate` service exists because provisioning is a deploy step: replicas
 # boot at the same time, and every one of them issuing CREATE TABLE IF NOT EXISTS
@@ -14,6 +15,7 @@ x-db-env: &db-env
   RHOSOCIAL_SCHEDULE_DB_NAME: ${RHOSOCIAL_SCHEDULE_DB_NAME:-schedule_manager_db}
   RHOSOCIAL_SCHEDULE_DB_USER: ${RHOSOCIAL_SCHEDULE_DB_USER:-postgres}
   RHOSOCIAL_SCHEDULE_DB_PASSWORD: ${RHOSOCIAL_SCHEDULE_DB_PASSWORD:?set RHOSOCIAL_SCHEDULE_DB_PASSWORD in .env}
+  RHOSOCIAL_SCHEDULE_DB_SCHEMA: ${RHOSOCIAL_SCHEDULE_DB_SCHEMA:-schedule}
 
 x-app: &app
   image: schedule-manager:local
@@ -21,6 +23,10 @@ x-app: &app
     context: .
   environment:
     <<: *db-env
+    RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM: ${RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM:-local}
+    # The standalone sign-in page signs its host-only session cookie with this.
+    # Required in local mode; a console deployment ignores it.
+    RHOSOCIAL_SCHEDULE_LOGIN_SESSION_SECRET: ${RHOSOCIAL_SCHEDULE_LOGIN_SESSION_SECRET:?set RHOSOCIAL_SCHEDULE_LOGIN_SESSION_SECRET in .env}
     RHOSOCIAL_SCHEDULE_BIND_HOST: 0.0.0.0
     RHOSOCIAL_SCHEDULE_BIND_PORT: "8000"
     # This is the OAuth resource identifier that issued tokens are bound to, so it

@@ -29,7 +29,7 @@ from pydantic import (
 )
 
 from . import __version__
-from .models.user import APP_ID, READ, SCOPES, WRITE
+from .auth import APP_ID, READ, SCOPES, WRITE
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .config import IdentityConfig
@@ -204,9 +204,10 @@ class ScheduleManifest:
     NAME = "Schedule Manager"
     SOURCE = "https://github.com/vistart/schedule-manager"
     LICENSE = "MIT"
-    #: Only English is served today; the platform asks first-party apps for the
-    #: six UN working languages once a UI exists to translate.
-    LANGUAGES: tuple[str, ...] = ("en",)
+    #: The sign-in page is the one UI this service serves, and it ships with the
+    #: six UN working languages (the library's catalogues).  ``zh-CN`` is the
+    #: manifest's spelling of the ``zh_CN`` catalogue directory.
+    LANGUAGES: tuple[str, ...] = ("en", "zh_CN", "ar", "fr", "ru", "es")
     DEFAULT_LANGUAGE = "en"
 
     PATH = "/.well-known/agent-app.json"
@@ -229,7 +230,7 @@ class ScheduleManifest:
 
     @classmethod
     def build(
-        cls, public_url: str, *, identity: "IdentityConfig | None" = None
+        cls, public_url: str, *, identity: IdentityConfig | None = None
     ) -> AppManifest:
         """Assemble the document for a deployment reachable at *public_url*.
 

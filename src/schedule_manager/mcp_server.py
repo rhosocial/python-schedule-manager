@@ -6,8 +6,10 @@ request:
 
 * ``agentplane`` (console) — agentplane's security kernel verifies a Keycloak
   JWT locally against a cached JWKS; the row owner is the token's ``sub``.
-* ``local`` (standalone) — the token is opaque and resolves against
-  ``sm_api_tokens``; the row owner is that account's UUID.
+* ``local`` (standalone) — the token is opaque and resolves through
+  ``rhosocial.user``'s ``AsyncLocalTokenVerifier`` against ``local_tokens`` and
+  ``user_infos``; the row owner is the local user id rendered as text.  The
+  same process also serves the library's sign-in surface on its own origin.
 
 Either way the SDK publishes the verified subject on a request-scoped ContextVar
 before any tool runs, so tools never see a token and never take an identity
@@ -19,9 +21,9 @@ protected-resource document, the per-tool 403 with its ``scope=`` challenge
 and the request-body cap all come from that one assembly, so this service
 cannot drift from the rest of the family on any of them.
 
-No MCP tool may enumerate across users.  ``User`` and ``ApiToken`` are not
-user-scoped models (management code needs cross-user reads), so exposing them
-as tools would be a full user dump.
+No MCP tool may enumerate across users.  ``LocalAccounts`` is management code
+for the CLI and is never exposed as a tool — a tool that could list accounts
+would be a full user dump.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -41,24 +43,27 @@ from mcp.server.transport_security import TransportSecuritySettings
 from rhosocial.agentplane.security.config import (
     HEALTH_PATH,
     MCP_PATH,
+    PRM_PATH,
     ServiceConfig,
 )
-from rhosocial.agentplane.security.config import PRM_PATH as PRM_PATH
 from rhosocial.agentplane.shell.mcp import auth_settings, build_mcp_app
 
-from .auth import MCP_TOOL_SCOPES
+from .accounts import LocalAccounts
+from .auth import MCP_TOOL_SCOPES, SCOPES
 from .config import (
     IdentityConfig,
     ServerConfig,
     configure_logging,
     get_identity_config,
+    get_login_config,
     get_server_config,
 )
 from .credentials import CredentialSources
 from .db import close_pool, connection, create_pool
 from .identity import current_user_id
+from .local_login import LocalIdentity
 from .manifest import ScheduleManifest
-from .models import SCOPES, Schedule, User
+from .models import Schedule
 
 MANIFEST_PATH = ScheduleManifest.PATH
 LIVE_PATH = ScheduleManifest.LIVE_PATH
@@ -71,6 +76,10 @@ READY_PATH = ScheduleManifest.READY_PATH
 #: question (can this instance serve?).
 
 log = logging.getLogger(__name__)
+
+#: Re-exported because callers (the tests, and any launcher) address these paths
+#: by importing them from here rather than from the framework.
+__all__ = ["PRM_PATH"]
 
 
 class _ProcessState:
@@ -174,7 +183,7 @@ class _ServiceEndpoints:
     and the manifest names permissions, never a token.
     """
 
-    __slots__ = ("_app", "_manifest", "_health_paths")
+    __slots__ = ("_app", "_health_paths", "_manifest")
 
     def __init__(self, app: Any, server: ServerConfig, identity: IdentityConfig) -> None:
         self._app = app
@@ -262,9 +271,21 @@ class _Assembly:
 
     Nothing here touches the network or the database: the JWKS cache fetches on
     the first request that needs a key, and the pool is created by the lifespan.
+
+    A console deployment constructs **no local identity at all** — no sign-in
+    surface, no password seam, no local verifier.  The branch is here, in
+    :attr:`local_identity`, rather than at each call site.
     """
 
-    __slots__ = ("identity", "server_config", "resource", "source", "verifier", "server")
+    __slots__ = (
+        "_local",
+        "identity",
+        "resource",
+        "server",
+        "server_config",
+        "source",
+        "verifier",
+    )
 
     def __init__(
         self,
@@ -276,19 +297,23 @@ class _Assembly:
         self.identity = identity or get_identity_config()
         self.server_config = server_config or get_server_config()
         #: RFC 8707 identifier of the MCP endpoint: what a client dials, and
-        #: what the authorization server binds the token's ``aud`` to.
+        #: what the credential verifier stamps on its answers.
         self.resource = self.identity.resource_url(self.server_config.public_url)
-        self.source = source or CredentialSources.from_identity(self.identity)
-        self.verifier = CredentialSources.sdk_verifier(
-            self.source,
-            # The SDK verifies from its own authentication layer, outside the
-            # request middleware, so a database-backed source needs the pool and
-            # a way into a connection scope.  Injected rather than imported:
-            # this module imports `credentials`, so importing back would be a
-            # cycle.
+        self.source = source or CredentialSources.from_identity(
+            self.identity,
+            resource=self.resource,
+            # The SDK authenticates before the request middleware has bound a
+            # connection, so the local verifier needs the pool and a way into a
+            # connection scope.  Injected rather than imported: this module
+            # imports `credentials`, so importing back would be a cycle.
             pool=lambda: STATE.pool,
             connection=connection,
         )
+        #: The one verifier.  Both sources speak the SDK's ``verify_token``
+        #: dialect and the gate's ``verify`` dialect, so the server and the
+        #: scope gate share this exact object and a request verifies once.
+        self.verifier = self.source
+        self._local: LocalIdentity | None = None
         self.server = MCPServer(
             "schedule-manager",
             instructions=(
@@ -299,16 +324,28 @@ class _Assembly:
             ),
             lifespan=lifespan,
             middleware=[_PooledConnectionMiddleware()],
-            # The one verifier: agentplane's JwtTokenVerifier in console mode,
-            # the local token-table adapter in standalone mode.  Both come from
-            # the same source object the scope gate above the SDK resolves
-            # through, so a request verifies once.
             token_verifier=self.verifier,
             auth=auth_settings(
                 self.identity.issuer_url(self.server_config.public_url),
                 self.resource,
             ),
         )
+
+    @property
+    def local_identity(self) -> LocalIdentity | None:
+        """The standalone sign-in surface, or ``None`` for a console deployment.
+
+        Built on first use, not in the constructor: ``ASSEMBLY`` is created at
+        import time, and a deployment without a configured session secret must
+        still be importable (the CLI and a console deployment never construct
+        it).  A console deployment returns ``None`` without reading a single
+        login setting.
+        """
+        if self.identity.is_agentplane:
+            return None
+        if self._local is None:
+            self._local = LocalIdentity.from_config(get_login_config())
+        return self._local
 
     def service_config(self) -> ServiceConfig:
         """This service's MCP description: vocabulary, tool map, resource.
@@ -339,7 +376,7 @@ class _Assembly:
 
     def app(self) -> Any:
         """The ASGI application: this service's endpoints over the assembly."""
-        return _ServiceEndpoints(
+        endpoints = _ServiceEndpoints(
             build_mcp_app(
                 self.server,
                 config=self.service_config(),
@@ -349,20 +386,26 @@ class _Assembly:
                 verifier=self.verifier,
                 mcp_path=MCP_PATH,
                 # This service keeps no per-user projection row: identity is the
-                # token's subject, so there is nothing to resolve or create.
+                # credential's subject, so there is nothing to resolve or create.
                 resolve_projection=False,
                 transport_security=self.transport_security(),
             ),
             self.server_config,
             self.identity,
         )
+        local = self.local_identity
+        if local is None:
+            return endpoints
+        # A human opening a browser on this origin gets the library's sign-in
+        # page; every MCP path still goes to the assembly untouched.
+        return local.gateway(endpoints)
 
 
 ASSEMBLY = _Assembly()
 
 #: The server the tool decorators below register on.  Built from the process's
 #: own settings, so a console deployment's tools are served behind the console
-#: verifier and a standalone deployment's behind its token table.
+#: verifier and a standalone deployment's behind the library's local verifier.
 mcp = ASSEMBLY.server
 
 
@@ -370,18 +413,18 @@ mcp = ASSEMBLY.server
 async def whoami() -> dict:
     """Report which identity this session is acting as, and what the token may do.
 
-    ``user_id`` is the row-owner key every user-scoped table shares: the
-    ``sm_users.id`` of the local account, or the token's ``sub`` under a central
-    authorization server.  The username is reported only by a deployment that
-    owns a local directory; a console deployment has no user table of its own
-    and answers ``None`` rather than reading one it does not maintain.
+    ``user_id`` is the row-owner key every user-scoped table shares: the local
+    user id rendered as text in a standalone deployment, or the token's ``sub``
+    under a central authorization server.  The username is reported only by a
+    deployment that owns a local directory; a console deployment has no user
+    table of its own and answers ``None`` rather than reading one it does not
+    maintain.
     """
     token = get_access_token()
     user_id = current_user_id()
     username = None
     if not ASSEMBLY.identity.is_agentplane:
-        user = await User.find_one(user_id)
-        username = user.username if user is not None else None
+        username = await LocalAccounts.username_of(user_id)
     return {
         "user_id": user_id,
         "username": username,
@@ -390,7 +433,7 @@ async def whoami() -> dict:
         # The SDK reports ``exp`` as a POSIX timestamp; a client reads it as an
         # instant, so render it with an offset rather than as a bare integer.
         "expires_at": (
-            datetime.fromtimestamp(int(token.expires_at), timezone.utc).isoformat()
+            datetime.fromtimestamp(int(token.expires_at), UTC).isoformat()
             if token is not None and token.expires_at
             else None
         ),

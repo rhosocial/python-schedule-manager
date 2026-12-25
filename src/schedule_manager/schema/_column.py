@@ -11,7 +11,7 @@ named queries in :mod:`schedule_manager.schema.queries` own the SQL side.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any
 
 from rhosocial.activerecord.backend.expression import (
     ColumnConstraint,
@@ -41,21 +41,25 @@ class ColumnClauses:
 
     @staticmethod
     def definition(
-        dialect: "SQLDialectBase",
+        dialect: SQLDialectBase,
         name: str,
-        data_type: "DataType",
+        data_type: DataType,
         *,
         primary_key: bool = False,
         not_null: bool = False,
         unique: bool = False,
         default: Any | None = None,
-        references: Optional[tuple[str, str]] = None,
-        on_delete: Optional[ReferentialAction] = None,
+        references: tuple[str, str] | None = None,
+        on_delete: ReferentialAction | None = None,
+        schema: str | None = None,
     ) -> ColumnDefinition:
         """Build one ``ColumnDefinition``.
 
         ``references`` is ``(table, column)``; combined with ``on_delete`` it
-        emits a column-level ``FOREIGN KEY``.
+        emits a column-level ``FOREIGN KEY``.  ``schema`` qualifies both the
+        referenced table and — through the enclosing statement — the table
+        being defined, so a foreign key can never bind to a same-named table in
+        another schema.
 
         ``PRIMARY KEY``, ``UNIQUE`` and ``FOREIGN KEY`` are emitted *anonymous*,
         so PostgreSQL names them ``<table>_<column>_pkey`` / ``_key`` / ``_fkey``,
@@ -93,7 +97,7 @@ class ColumnClauses:
                     dialect,
                     branch=ColumnForeignKeyConstraint(
                         dialect,
-                        (Table(dialect, table), [target]),
+                        (Table(dialect, table, schema_name=schema), [target]),
                         on_delete=on_delete,
                     ),
                 )
@@ -106,9 +110,11 @@ class ColumnClauses:
         )
 
     @staticmethod
-    def table(name: str, dialect: "SQLDialectBase") -> Table:
-        """The ``Table`` object a statement or a reference points at."""
-        return Table(dialect, name)
+    def table(
+        name: str, dialect: SQLDialectBase, schema: str | None = None
+    ) -> Table:
+        """The ``Table`` object a statement points at, qualified when asked."""
+        return Table(dialect, name, schema_name=schema)
 
 
 class StatementClauses:
@@ -116,19 +122,19 @@ class StatementClauses:
 
     @staticmethod
     def create_index(
-        dialect: "SQLDialectBase",
+        dialect: SQLDialectBase,
         index_name: str,
         table_name: str,
         columns: list[str],
         *,
         unique: bool = False,
+        schema: str | None = None,
     ) -> CreateIndexStatement:
         """Build a standalone ``CREATE INDEX IF NOT EXISTS``.
 
-        Index names are schema-global in PostgreSQL, which is why every one of
-        them carries the ``sm_`` prefix: another service sharing this database
-        would otherwise collide on creation and take the whole ``create_all``
-        down.
+        Index names share one PostgreSQL namespace, but the name is kept as
+        declared so a deployment that moves the table between schemas does not
+        have to rename an existing index.
 
         Indexes are not inlined in ``CREATE TABLE``: PostgreSQL's planner
         suggests the split layout, and the statement refuses an inline index
@@ -137,7 +143,7 @@ class StatementClauses:
         return CreateIndexStatement(
             dialect,
             index=Index(dialect, index_name),
-            table=Table(dialect, table_name),
+            table=Table(dialect, table_name, schema_name=schema),
             columns=columns,
             unique=unique,
             if_not_exists=True,
@@ -145,7 +151,11 @@ class StatementClauses:
 
     @staticmethod
     def drop_table(
-        dialect: "SQLDialectBase", table_name: str
+        dialect: SQLDialectBase,
+        table_name: str,
+        schema: str | None = None,
     ) -> DropTableStatement:
         """Build ``DROP TABLE IF EXISTS``."""
-        return DropTableStatement(dialect, Table(dialect, table_name), if_exists=True)
+        return DropTableStatement(
+            dialect, Table(dialect, table_name, schema_name=schema), if_exists=True
+        )

@@ -38,7 +38,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -103,7 +103,7 @@ class LevelResult:
         if not self.latencies:
             return 0.0
         ordered = sorted(self.latencies)
-        index = min(len(ordered) - 1, int(round(p / 100 * (len(ordered) - 1))))
+        index = min(len(ordered) - 1, round(p / 100 * (len(ordered) - 1)))
         return ordered[index]
 
 
@@ -153,13 +153,13 @@ class Server:
         self.log_path = f"/tmp/schedule-bench-{port}.log"
         self._log = None
 
-    def __enter__(self) -> "Server":
+    def __enter__(self) -> Self:
         env = dict(os.environ)
         env["SCHEDULE_BIND_HOST"] = "127.0.0.1"
         env["SCHEDULE_BIND_PORT"] = str(self.port)
         env["SCHEDULE_PUBLIC_URL"] = f"http://127.0.0.1:{self.port}"
-        env["SCHEDULE_ALLOWED_HOSTS"] = f"127.0.0.1:*"
-        env["SCHEDULE_ALLOWED_ORIGINS"] = f"http://127.0.0.1:*"
+        env["SCHEDULE_ALLOWED_HOSTS"] = "127.0.0.1:*"
+        env["SCHEDULE_ALLOWED_ORIGINS"] = "http://127.0.0.1:*"
         env["SCHEDULE_POOL_MIN"] = "1"
         env["SCHEDULE_POOL_MAX"] = str(self.pool_max or POOL_MAX)
         env["SCHEDULE_LOG_LEVEL"] = "ERROR"
@@ -389,7 +389,7 @@ def test_connection_sweep(seeded):
 
 def _pct(values: list[float], p: float) -> float:
     ordered = sorted(values)
-    index = min(len(ordered) - 1, int(round(p / 100 * (len(ordered) - 1))))
+    index = min(len(ordered) - 1, round(p / 100 * (len(ordered) - 1)))
     return ordered[index]
 
 
@@ -480,11 +480,14 @@ def test_worker_scaling(seeded):
 @pytest.fixture(scope="module")
 async def seeded():
     """Create the dataset: N identities with M schedules each, plus tokens."""
+    from rhosocial.user.identity.token import LocalTokenPrincipal
+
+    from schedule_manager.accounts import LocalAccounts
+    from schedule_manager.auth import SCOPES
     from schedule_manager.config import configure_logging, get_db_config
     from schedule_manager.db import close_pool, connection, create_pool
-    from rhosocial.agentplane.security import Principal
     from schedule_manager.identity import set_cli_principal
-    from schedule_manager.models import SCOPES, Schedule, User
+    from schedule_manager.models import Schedule
     from schedule_manager.schema import create_all, drop_all
 
     configure_logging()
@@ -498,11 +501,18 @@ async def seeded():
         identities = []
         async with connection(pool):
             for index in range(USERS):
-                user, token = await User.open_account(
-                    f"bench{index}_{SEED}", scopes=SCOPES, label=f"bench-{index}"
+                user = await LocalAccounts.create(
+                    f"bench{index}_{SEED}", password="pw"
                 )
+                issued = await LocalAccounts.issue_token(user.id, SCOPES)
                 set_cli_principal(
-                    Principal(central_user_id=str(user.id)), token
+                    LocalTokenPrincipal(
+                        subject=str(user.id),
+                        scopes=frozenset(SCOPES),
+                        expires_at=None,
+                        token_id=str(issued.token_id),
+                    ),
+                    issued.token,
                 )
                 records = [
                     Schedule(
@@ -515,9 +525,9 @@ async def seeded():
                 await Schedule.bulk_create(records, batch_size=200)
                 identities.append(
                     {
-                        "id": user.id,
+                        "id": str(user.id),
                         "ordinal": index,
-                        "token": token,
+                        "token": issued.token,
                         "expected": PER_USER,
                     }
                 )
@@ -563,9 +573,13 @@ def _assert_no_leak(counter: Counter, payload: Any, owner: int) -> None:
     for item in payload.get("items", []) or []:
         title = str(item.get("title", ""))
         parts = title.split("-")
-        if len(parts) >= 2 and parts[0] == "task" and parts[1].isdigit():
-            if int(parts[1]) != owner:
-                counter.leaks.append(f"identity {owner} saw {title}")
+        if (
+            len(parts) >= 2
+            and parts[0] == "task"
+            and parts[1].isdigit()
+            and int(parts[1]) != owner
+        ):
+            counter.leaks.append(f"identity {owner} saw {title}")
 
 
 # ── The load itself ─────────────────────────────────────────────────────────

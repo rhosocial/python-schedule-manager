@@ -80,8 +80,8 @@ def main() -> None:
             )
         else:
             print(
-                "Next: schedule-manager user open --username <name>   "
-                "(prints a token once)"
+                "Next: schedule-manager user create --username <name> --password <secret>   "
+                "(then: schedule-manager token issue --user <id>)"
             )
     except subprocess.CalledProcessError as exc:
         print(
