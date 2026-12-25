@@ -209,7 +209,7 @@ class _ServiceEndpoints:
 
         The probe borrows from the same pool the tool calls use, so a saturated
         pool delays it — there is no reserved spare connection, because an idle
-        one is exactly what ``SCHEDULE_POOL_MAX`` exists to bound.  Any
+        one is exactly what ``<BRAND>_SCHEDULE_POOL_MAX`` exists to bound.  Any
         exception is swallowed: a probe that raised would surface as a 500 from
         uvicorn rather than the 503 a load balancer needs to see.
         """

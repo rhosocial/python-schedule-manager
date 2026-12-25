@@ -31,8 +31,9 @@ from rhosocial.agentplane.security import JwtTokenVerifier, Principal
 
 from schedule_manager.config import (
     IDENTITY_AGENTPLANE,
-    IDENTITY_ENV_VARS,
+    IDENTITY_FIELDS,
     IDENTITY_LOCAL,
+    EnvironmentNames,
     IdentityConfig,
     ServerConfig,
 )
@@ -78,8 +79,10 @@ SERVER = ServerConfig(
 @pytest.fixture(autouse=True)
 def _clean_identity_env(monkeypatch):
     """Every case starts from "nothing configured", so a `.env` cannot decide."""
-    for name in IDENTITY_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
+    names = EnvironmentNames.from_environment()
+    for field in IDENTITY_FIELDS:
+        monkeypatch.delenv(names.branded(field), raising=False)
+        monkeypatch.delenv(names.legacy(field), raising=False)
     yield
 
 

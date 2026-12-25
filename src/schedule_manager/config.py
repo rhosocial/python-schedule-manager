@@ -1,11 +1,19 @@
 """Runtime configuration, loaded from environment variables with .env fallback.
 
-Four groups:
+Every name this service reads is ``<BRAND>_SCHEDULE_<FIELD>``.  Four groups:
 
-* database connection — ``SCHEDULE_DB_*``
-* identity system — ``SCHEDULE_IDENTITY_*``, see :class:`IdentityConfig`
-* bearer token for local callers — ``SCHEDULE_TOKEN`` / ``SCHEDULE_TOKEN_FILE``
-* remote server — ``SCHEDULE_BIND_*``, ``SCHEDULE_PUBLIC_URL``
+* database connection — ``<BRAND>_SCHEDULE_DB_*``
+* identity system — ``<BRAND>_SCHEDULE_IDENTITY_*``, see :class:`IdentityConfig`
+* bearer token for local callers — ``<BRAND>_SCHEDULE_TOKEN`` /
+  ``<BRAND>_SCHEDULE_TOKEN_FILE``
+* remote server — ``<BRAND>_SCHEDULE_BIND_*``, ``<BRAND>_SCHEDULE_PUBLIC_URL``
+
+``<BRAND>`` is not compiled in: this module reads the one bootstrap variable
+``APP_BRAND`` (default ``RHOSOCIAL``) and composes every other name from it, as
+rule 5 of the configuration policy requires.  The pre-brand names
+(``SCHEDULE_<FIELD>``) stay readable for one release as aliases — the branded
+name wins, the alias is read once and logged, and it is removed in the next
+release.
 """
 
 from __future__ import annotations
@@ -14,7 +22,7 @@ import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cache, lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -22,25 +30,125 @@ from dotenv import load_dotenv
 from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.activerecord.backend.impl.postgres.config import PostgresConnectionConfig
 
-DB_ENV_VARS = (
-    "SCHEDULE_DB_HOST",
-    "SCHEDULE_DB_PORT",
-    "SCHEDULE_DB_NAME",
-    "SCHEDULE_DB_USER",
-    "SCHEDULE_DB_PASSWORD",
+# ── Environment names (rule 5) ───────────────────────────────────────────────
+
+#: The one bootstrap variable.  A deployer running under their own brand sets
+#: ``APP_BRAND=ACME`` and every other name here becomes ``ACME_SCHEDULE_<FIELD>``.
+BRAND_ENV_VAR = "APP_BRAND"
+
+#: The brand this service ships under when the operator says nothing.
+DEFAULT_BRAND = "RHOSOCIAL"
+
+#: This service's segment in every name (``SCHEDULE`` in the policy table).
+APP_CODE = "SCHEDULE"
+
+PUBLIC_URL_FIELD = "PUBLIC_URL"
+
+DB_HOST_FIELD = "DB_HOST"
+DB_PORT_FIELD = "DB_PORT"
+DB_NAME_FIELD = "DB_NAME"
+DB_USER_FIELD = "DB_USER"
+DB_PASSWORD_FIELD = "DB_PASSWORD"
+
+DB_FIELDS = (
+    DB_HOST_FIELD,
+    DB_PORT_FIELD,
+    DB_NAME_FIELD,
+    DB_USER_FIELD,
+    DB_PASSWORD_FIELD,
 )
 
-TOKEN_ENV_VARS = ("SCHEDULE_TOKEN", "SCHEDULE_TOKEN_FILE")
+TOKEN_FIELD = "TOKEN"
+TOKEN_FILE_FIELD = "TOKEN_FILE"
+TOKEN_FIELDS = (TOKEN_FIELD, TOKEN_FILE_FIELD)
 
-SERVER_ENV_VARS = (
-    "SCHEDULE_BIND_HOST",
-    "SCHEDULE_BIND_PORT",
-    "SCHEDULE_PUBLIC_URL",
-    "SCHEDULE_ALLOWED_HOSTS",
-    "SCHEDULE_ALLOWED_ORIGINS",
-    "SCHEDULE_WORKERS",
-    "SCHEDULE_UVICORN_LOG_LEVEL",
+BIND_HOST_FIELD = "BIND_HOST"
+BIND_PORT_FIELD = "BIND_PORT"
+ALLOWED_HOSTS_FIELD = "ALLOWED_HOSTS"
+ALLOWED_ORIGINS_FIELD = "ALLOWED_ORIGINS"
+WORKERS_FIELD = "WORKERS"
+UVICORN_LOG_LEVEL_FIELD = "UVICORN_LOG_LEVEL"
+
+SERVER_FIELDS = (
+    BIND_HOST_FIELD,
+    BIND_PORT_FIELD,
+    PUBLIC_URL_FIELD,
+    ALLOWED_HOSTS_FIELD,
+    ALLOWED_ORIGINS_FIELD,
+    WORKERS_FIELD,
+    UVICORN_LOG_LEVEL_FIELD,
 )
+
+LOG_LEVEL_FIELD = "LOG_LEVEL"
+POOL_MIN_FIELD = "POOL_MIN"
+POOL_MAX_FIELD = "POOL_MAX"
+
+
+@cache
+def _note_legacy(alias: str, branded: str) -> None:
+    """Say once that a pre-brand name is still in use, and that it will go."""
+    logging.getLogger("schedule_manager").warning(
+        "%s is a pre-brand name kept for one release; set %s instead.",
+        alias,
+        branded,
+    )
+
+
+@dataclass(frozen=True)
+class EnvironmentNames:
+    """The environment names of one deployment brand.
+
+    ``brand`` is the only segment that is not compiled in: it is read from
+    :data:`BRAND_ENV_VAR` by :meth:`from_environment`, the one read of the
+    bootstrap variable in the package.  Every setting in this module goes
+    through :meth:`lookup` / :meth:`text` / :meth:`required`, so "the branded
+    name wins and the alias is read once and logged" holds at one seam rather
+    than at each call site separately.
+    """
+
+    brand: str
+
+    @staticmethod
+    def from_environment() -> EnvironmentNames:
+        """Read the bootstrap brand; the only read of ``APP_BRAND``."""
+        brand = (os.environ.get(BRAND_ENV_VAR) or "").strip()
+        return EnvironmentNames(brand=brand or DEFAULT_BRAND)
+
+    def branded(self, field: str) -> str:
+        """The canonical name: ``<BRAND>_<APP>_<FIELD>``."""
+        return f"{self.brand}_{APP_CODE}_{field}"
+
+    def legacy(self, field: str) -> str:
+        """The pre-brand name (``SCHEDULE_<FIELD>``), readable one release."""
+        return f"{APP_CODE}_{field}"
+
+    def lookup(self, field: str, default: str | None = None) -> str | None:
+        """The branded value, else the alias, else ``default``."""
+        value = os.environ.get(self.branded(field))
+        if value is not None:
+            return value
+        value = os.environ.get(self.legacy(field))
+        if value is not None:
+            _note_legacy(self.legacy(field), self.branded(field))
+            return value
+        return default
+
+    def text(self, field: str, default: str) -> str:
+        """The value, or ``default`` when neither name is set."""
+        value = self.lookup(field)
+        return default if value is None else value
+
+    def required(self, field: str) -> str:
+        """The value, or a refusal naming the variable to set."""
+        value = self.lookup(field)
+        if value:
+            return value
+        raise DatabaseError(f"Missing {self.branded(field)}")
+
+
+def _variable(field: str) -> str:
+    """The name an operator must set for this field, under this deployment."""
+    return EnvironmentNames.from_environment().branded(field)
 
 
 @lru_cache(maxsize=1)
@@ -83,10 +191,11 @@ def configure_logging() -> None:
     """Quiet the ORM down.
 
     Its default level is DEBUG and it logs every statement, which would bury the
-    JSON envelope the CLI contract promises on stdout.  ``SCHEDULE_LOG_LEVEL``
-    overrides.
+    JSON envelope the CLI contract promises on stdout.
+    ``<BRAND>_SCHEDULE_LOG_LEVEL`` overrides.
     """
-    raw = os.environ.get("SCHEDULE_LOG_LEVEL", "WARNING").upper()
+    _ensure_env_loaded()
+    raw = EnvironmentNames.from_environment().text(LOG_LEVEL_FIELD, "WARNING").upper()
     level = getattr(logging, raw, None)
     if not isinstance(level, int):
         level = logging.WARNING
@@ -103,8 +212,8 @@ def configure_logging() -> None:
 
 
 
-def _require(names: tuple[str, ...], *, what: str) -> None:
-    missing = [name for name in names if not os.environ.get(name)]
+def _require(names: EnvironmentNames, fields: tuple[str, ...], *, what: str) -> None:
+    missing = [names.branded(field) for field in fields if not names.lookup(field)]
     if missing:
         raise DatabaseError(
             f"Missing {what}: "
@@ -119,49 +228,56 @@ def _require(names: tuple[str, ...], *, what: str) -> None:
 def get_db_config() -> PostgresConnectionConfig:
     """Get database connection config from environment variables."""
     _ensure_env_loaded()
-    _require(DB_ENV_VARS, what="database configuration")
+    names = EnvironmentNames.from_environment()
+    _require(names, DB_FIELDS, what="database configuration")
     return PostgresConnectionConfig(
-        host=os.environ["SCHEDULE_DB_HOST"],
-        port=int(os.environ["SCHEDULE_DB_PORT"]),
-        database=os.environ["SCHEDULE_DB_NAME"],
-        username=os.environ["SCHEDULE_DB_USER"],
-        password=os.environ["SCHEDULE_DB_PASSWORD"],
+        host=names.required(DB_HOST_FIELD),
+        port=int(names.required(DB_PORT_FIELD)),
+        database=names.required(DB_NAME_FIELD),
+        username=names.required(DB_USER_FIELD),
+        password=names.required(DB_PASSWORD_FIELD),
     )
 
 
 def get_token() -> str | None:
     """Return the bearer token for a local caller, or ``None`` if none is set.
 
-    ``SCHEDULE_TOKEN_FILE`` is preferred over ``SCHEDULE_TOKEN`` when both are
-    present: the file can be chmod 600, whereas a value exported into the
-    environment is visible in ``/proc/<pid>/environ`` and to anything that can
-    read the shell.  Neither should ever be committed — put the token in the
-    client's own config, and have opencode substitute ``{env:VAR}``.
+    ``<BRAND>_SCHEDULE_TOKEN_FILE`` is preferred over
+    ``<BRAND>_SCHEDULE_TOKEN`` when both are present: the file can be chmod 600,
+    whereas a value exported into the environment is visible in
+    ``/proc/<pid>/environ`` and to anything that can read the shell.  Neither
+    should ever be committed — put the token in the client's own config, and
+    have opencode substitute ``{env:VAR}``.
     """
     _ensure_env_loaded()
-    path = os.environ.get("SCHEDULE_TOKEN_FILE")
+    names = EnvironmentNames.from_environment()
+    path = names.lookup(TOKEN_FILE_FIELD)
     if path:
         resolved = Path(path).expanduser()
         if not resolved.exists():
-            raise DatabaseError(f"SCHEDULE_TOKEN_FILE points at a missing file: {resolved}")
+            raise DatabaseError(
+                f"{names.branded(TOKEN_FILE_FIELD)} points at a missing file: {resolved}"
+            )
         token = resolved.read_text(encoding="utf-8").strip()
         if not token:
-            raise DatabaseError(f"SCHEDULE_TOKEN_FILE is empty: {resolved}")
+            raise DatabaseError(
+                f"{names.branded(TOKEN_FILE_FIELD)} is empty: {resolved}"
+            )
         return token
-    token = (os.environ.get("SCHEDULE_TOKEN") or "").strip()
+    token = (names.lookup(TOKEN_FIELD) or "").strip()
     return token or None
 
 
 #: Warmup connections a long-running server opens, and the ceiling per pool.
-#: These are the settings values ``SCHEDULE_POOL_MIN`` / ``SCHEDULE_POOL_MAX``
-#: default to; no caller repeats them.
+#: These are the settings values ``<BRAND>_SCHEDULE_POOL_MIN`` /
+#: ``<BRAND>_SCHEDULE_POOL_MAX`` default to; no caller repeats them.
 POOL_WARMUP = 1
 POOL_MAX = 10
 
 #: Warmup connections for a process that exits after one command.  The CLI
 #: wants none: its warmup connects would be paid for and then torn down, which
-#: is a second connect for no benefit.  An explicit ``SCHEDULE_POOL_MIN`` still
-#: wins, so this is only "unchanged if the operator says nothing".
+#: is a second connect for no benefit.  An explicit pool minimum still wins, so
+#: this is only "unchanged if the operator says nothing".
 CLI_POOL_WARMUP = 0
 
 
@@ -176,8 +292,8 @@ class PoolConfigValues:
 
     min_size: int = POOL_WARMUP
     max_size: int = POOL_MAX
-    #: Note: with ``SCHEDULE_WORKERS > 1`` every worker opens its own pool, so
-    #: the server needs ``workers * max_size`` connections in total.
+    #: Note: with ``<BRAND>_SCHEDULE_WORKERS > 1`` every worker opens its own
+    #: pool, so the server needs ``workers * max_size`` connections in total.
 
 
 def get_pool_config(*, warmup: int | None = None) -> PoolConfigValues:
@@ -189,14 +305,18 @@ def get_pool_config(*, warmup: int | None = None) -> PoolConfigValues:
     rather than carrying a connection count of its own.
     """
     _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
     min_default = POOL_WARMUP if warmup is None else warmup
     try:
         return PoolConfigValues(
-            min_size=int(os.environ.get("SCHEDULE_POOL_MIN", str(min_default))),
-            max_size=int(os.environ.get("SCHEDULE_POOL_MAX", str(POOL_MAX))),
+            min_size=int(names.text(POOL_MIN_FIELD, str(min_default))),
+            max_size=int(names.text(POOL_MAX_FIELD, str(POOL_MAX))),
         )
     except ValueError as e:
-        raise DatabaseError(f"Invalid SCHEDULE_POOL_MIN/MAX: {e}") from e
+        raise DatabaseError(
+            f"Invalid {names.branded(POOL_MIN_FIELD)}/"
+            f"{names.branded(POOL_MAX_FIELD)}: {e}"
+        ) from e
 
 
 def get_cli_pool_config() -> PoolConfigValues:
@@ -204,12 +324,12 @@ def get_cli_pool_config() -> PoolConfigValues:
     return get_pool_config(warmup=CLI_POOL_WARMUP)
 
 
-#: One process is one event loop on one core; ``SCHEDULE_WORKERS`` scales out.
-#: Every worker opens its own pool, so the total connection count the server
-#: needs is ``workers * POOL_MAX``.
+#: One process is one event loop on one core; ``<BRAND>_SCHEDULE_WORKERS``
+#: scales out.  Every worker opens its own pool, so the total connection count
+#: the server needs is ``workers * POOL_MAX``.
 SERVER_WORKERS = 1
 
-#: Uvicorn's own log level when ``SCHEDULE_UVICORN_LOG_LEVEL`` says nothing.
+#: Uvicorn's own log level when ``<BRAND>_SCHEDULE_UVICORN_LOG_LEVEL`` is unset.
 UVICORN_LOG_LEVEL = "warning"
 
 
@@ -227,7 +347,7 @@ class ServerConfig:
 
     @staticmethod
     def workers_from(raw: str | None) -> int:
-        """Parse ``SCHEDULE_WORKERS``.
+        """Parse ``<BRAND>_SCHEDULE_WORKERS``.
 
         One worker is the default because that is what an unconfigured
         deployment should get.  A value that is not a number, or is below one,
@@ -304,21 +424,20 @@ def get_server_config() -> ServerConfig:
     """Read the remote-server settings, falling back to loopback defaults.
 
     Nothing here is required to import the package; ``run_server`` is what needs
-    them.  ``SCHEDULE_PUBLIC_URL`` must be the externally reachable URL — it is
-    what gets published as the resource identifier and therefore what access
-    tokens are bound to.
+    them.  ``<BRAND>_SCHEDULE_PUBLIC_URL`` must be the externally reachable URL
+    — it is what gets published as the resource identifier and therefore what
+    access tokens are bound to.
     """
     _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
     return ServerConfig(
-        bind_host=os.environ.get("SCHEDULE_BIND_HOST", "127.0.0.1"),
-        bind_port=int(os.environ.get("SCHEDULE_BIND_PORT", "8000")),
-        public_url=os.environ.get("SCHEDULE_PUBLIC_URL", "http://127.0.0.1:8000"),
-        allowed_hosts=_split_list(os.environ.get("SCHEDULE_ALLOWED_HOSTS", "")),
-        allowed_origins=_split_list(os.environ.get("SCHEDULE_ALLOWED_ORIGINS", "")),
-        workers=ServerConfig.workers_from(os.environ.get("SCHEDULE_WORKERS")),
-        uvicorn_log_level=os.environ.get(
-            "SCHEDULE_UVICORN_LOG_LEVEL", UVICORN_LOG_LEVEL
-        ),
+        bind_host=names.text(BIND_HOST_FIELD, "127.0.0.1"),
+        bind_port=int(names.text(BIND_PORT_FIELD, "8000")),
+        public_url=names.text(PUBLIC_URL_FIELD, "http://127.0.0.1:8000"),
+        allowed_hosts=_split_list(names.text(ALLOWED_HOSTS_FIELD, "")),
+        allowed_origins=_split_list(names.text(ALLOWED_ORIGINS_FIELD, "")),
+        workers=ServerConfig.workers_from(names.lookup(WORKERS_FIELD)),
+        uvicorn_log_level=names.text(UVICORN_LOG_LEVEL_FIELD, UVICORN_LOG_LEVEL),
     )
 
 
@@ -346,13 +465,19 @@ JWKS_PATH = "/protocol/openid-connect/certs"
 #: another application is refused rather than re-used here.
 DEFAULT_IDENTITY_AUDIENCE = "schedule"
 
-IDENTITY_ENV_VARS = (
-    "SCHEDULE_IDENTITY_SYSTEM",
-    "SCHEDULE_IDENTITY_OAUTH_ISSUER",
-    "SCHEDULE_IDENTITY_OAUTH_AUDIENCE",
-    "SCHEDULE_IDENTITY_OAUTH_JWKS_URI",
-    "SCHEDULE_IDENTITY_RESOURCE",
-    "SCHEDULE_PUBLIC_URL",
+IDENTITY_SYSTEM_FIELD = "IDENTITY_SYSTEM"
+IDENTITY_ISSUER_FIELD = "IDENTITY_OAUTH_ISSUER"
+IDENTITY_AUDIENCE_FIELD = "IDENTITY_OAUTH_AUDIENCE"
+IDENTITY_JWKS_FIELD = "IDENTITY_OAUTH_JWKS_URI"
+IDENTITY_RESOURCE_FIELD = "IDENTITY_RESOURCE"
+
+IDENTITY_FIELDS = (
+    IDENTITY_SYSTEM_FIELD,
+    IDENTITY_ISSUER_FIELD,
+    IDENTITY_AUDIENCE_FIELD,
+    IDENTITY_JWKS_FIELD,
+    IDENTITY_RESOURCE_FIELD,
+    PUBLIC_URL_FIELD,
 )
 
 
@@ -381,34 +506,35 @@ class IdentityConfig:
     audience: str = DEFAULT_IDENTITY_AUDIENCE
     jwks_uri: str = ""
     #: RFC 8707 identifier of the MCP endpoint.  Empty means "derive it from
-    #: ``SCHEDULE_PUBLIC_URL`` at assembly time" (see :meth:`resource_url`),
-    #: which is what a deployment that never set
-    #: ``SCHEDULE_IDENTITY_RESOURCE`` wants.
+    #: ``<BRAND>_SCHEDULE_PUBLIC_URL`` at assembly time" (see
+    #: :meth:`resource_url`), which is what a deployment that never set
+    #: ``<BRAND>_SCHEDULE_IDENTITY_RESOURCE`` wants.
     resource: str = ""
 
     def __post_init__(self) -> None:
         if self.system not in IDENTITY_SYSTEMS:
             raise DatabaseError(
-                f"SCHEDULE_IDENTITY_SYSTEM={self.system!r} is not a registered "
-                f"identity system; choose one of: {', '.join(IDENTITY_SYSTEMS)}"
+                f"{_variable(IDENTITY_SYSTEM_FIELD)}={self.system!r} is not a "
+                f"registered identity system; choose one of: "
+                f"{', '.join(IDENTITY_SYSTEMS)}"
             )
         if not self.audience.strip():
             object.__setattr__(self, "audience", DEFAULT_IDENTITY_AUDIENCE)
         if self.resource and urlsplit(self.resource).scheme not in {"http", "https"}:
             raise DatabaseError(
-                f"SCHEDULE_IDENTITY_RESOURCE={self.resource!r} is not an absolute "
-                "http(s) URL"
+                f"{_variable(IDENTITY_RESOURCE_FIELD)}={self.resource!r} is not an "
+                "absolute http(s) URL"
             )
         if self.system == IDENTITY_AGENTPLANE:
             if not self.issuer.strip():
                 raise DatabaseError(
-                    "SCHEDULE_IDENTITY_OAUTH_ISSUER is required when "
-                    "SCHEDULE_IDENTITY_SYSTEM=agentplane"
+                    f"{_variable(IDENTITY_ISSUER_FIELD)} is required when "
+                    f"{_variable(IDENTITY_SYSTEM_FIELD)}=agentplane"
                 )
             if urlsplit(self.issuer).scheme not in {"http", "https"}:
                 raise DatabaseError(
-                    f"SCHEDULE_IDENTITY_OAUTH_ISSUER={self.issuer!r} is not an "
-                    "absolute http(s) URL"
+                    f"{_variable(IDENTITY_ISSUER_FIELD)}={self.issuer!r} is not "
+                    "an absolute http(s) URL"
                 )
             if not self.jwks_uri:
                 object.__setattr__(
@@ -444,20 +570,20 @@ class IdentityConfig:
 def get_identity_config() -> IdentityConfig:
     """Read the identity selection, with the canonical environment names.
 
-    ``SCHEDULE_IDENTITY_OAUTH_AUDIENCE`` defaults to the app id and
-    ``SCHEDULE_IDENTITY_OAUTH_JWKS_URI`` to the issuer's Keycloak path, so a
-    deployment normally sets the system and the issuer and nothing else.
+    ``<BRAND>_SCHEDULE_IDENTITY_OAUTH_AUDIENCE`` defaults to the app id and
+    ``<BRAND>_SCHEDULE_IDENTITY_OAUTH_JWKS_URI`` to the issuer's Keycloak path,
+    so a deployment normally sets the system and the issuer and nothing else.
     """
     _ensure_env_loaded()
+    names = EnvironmentNames.from_environment()
     server = get_server_config()
     return IdentityConfig(
-        system=(os.environ.get("SCHEDULE_IDENTITY_SYSTEM") or IDENTITY_LOCAL).strip(),
-        issuer=(os.environ.get("SCHEDULE_IDENTITY_OAUTH_ISSUER") or "").strip(),
-        audience=(os.environ.get("SCHEDULE_IDENTITY_OAUTH_AUDIENCE") or "").strip(),
-        jwks_uri=(os.environ.get("SCHEDULE_IDENTITY_OAUTH_JWKS_URI") or "").strip(),
+        system=(names.lookup(IDENTITY_SYSTEM_FIELD) or IDENTITY_LOCAL).strip(),
+        issuer=(names.lookup(IDENTITY_ISSUER_FIELD) or "").strip(),
+        audience=(names.lookup(IDENTITY_AUDIENCE_FIELD) or "").strip(),
+        jwks_uri=(names.lookup(IDENTITY_JWKS_FIELD) or "").strip(),
         resource=(
-            (os.environ.get("SCHEDULE_IDENTITY_RESOURCE") or "").strip()
-            or server.mcp_path
+            (names.lookup(IDENTITY_RESOURCE_FIELD) or "").strip() or server.mcp_path
         ),
     )
 
