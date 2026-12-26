@@ -1,0 +1,107 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: schedule-manager 0.2.0\n"
+"Language: es\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Permissions"
+msgstr "Permisos"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "Lo que se puede pedir a esta aplicación y qué significa cada permiso. La misma tabla se publica de forma legible por máquina en el manifiesto de la aplicación."
+
+msgid "This application"
+msgstr "Esta aplicación"
+
+msgid "Base URL"
+msgstr "URL base"
+
+msgid "Scopes"
+msgstr "Ámbitos"
+
+msgid "Scope"
+msgstr "Ámbito"
+
+msgid "What it allows"
+msgstr "Qué permite"
+
+msgid "Suggested holder"
+msgstr "Titular sugerido"
+
+msgid "Risk"
+msgstr "Riesgo"
+
+msgid "Enforced on"
+msgstr "Se aplica en"
+
+msgid "Related systems"
+msgstr "Sistemas relacionados"
+
+msgid "Issuer"
+msgstr "Emisor de identidad"
+
+msgid "Sign-in"
+msgstr "Inicio de sesión"
+
+msgid "Console"
+msgstr "Consola"
+
+msgid "No related systems are configured."
+msgstr "No hay sistemas relacionados configurados."
+
+msgid "Other applications"
+msgstr "Otras aplicaciones"
+
+msgid "Not enumerated by this application"
+msgstr "No enumeradas por esta aplicación"
+
+msgid "Where scopes are enforced"
+msgstr "Dónde se aplican los ámbitos"
+
+msgid "MCP tools are gated per scope by the agentplane assembly. CLI commands authenticate the caller but are authorized by local access and do not check scopes; the user and token management commands are also authorized by local access."
+msgstr "Las herramientas MCP se controlan ámbito por ámbito mediante el ensamblado de agentplane. Los comandos CLI autentican al llamador, pero se autorizan por acceso local y no comprueban ámbitos; los comandos de gestión user y token también se autorizan por acceso local."
+
+msgid "No scope required"
+msgstr "No requiere ámbito"
+
+msgid "user"
+msgstr "usuario"
+
+msgid "agent"
+msgstr "agente"
+
+msgid "operator"
+msgstr "operador"
+
+msgid "anonymous"
+msgstr "anónimo"
+
+msgid "low"
+msgstr "bajo"
+
+msgid "medium"
+msgstr "medio"
+
+msgid "high"
+msgstr "alto"
+
+msgid "Read schedules"
+msgstr "Leer agenda"
+
+msgid "Read your own schedules: get one, list, search, and see who you are."
+msgstr "Leer su propia agenda: consultar una, listar, buscar y conocer su identidad."
+
+msgid "Write schedules"
+msgstr "Escribir agenda"
+
+msgid "Create, update, complete and soft-delete your own schedules."
+msgstr "Crear, actualizar, completar y eliminar de forma lógica su propia agenda."
+
+msgid "Sign in to view the permission declaration."
+msgstr "Inicie sesión para ver la declaración de permisos."
+
+msgid "Manage your own schedules over MCP, scoped to the authenticated user."
+msgstr "Gestione su propia agenda mediante MCP, aislada por el usuario autenticado."

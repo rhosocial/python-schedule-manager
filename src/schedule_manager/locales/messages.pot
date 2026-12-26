@@ -1,0 +1,107 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: schedule-manager 0.2.0\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Permissions"
+msgstr ""
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr ""
+
+msgid "This application"
+msgstr ""
+
+msgid "Base URL"
+msgstr ""
+
+msgid "Scopes"
+msgstr ""
+
+msgid "Scope"
+msgstr ""
+
+msgid "What it allows"
+msgstr ""
+
+msgid "Suggested holder"
+msgstr ""
+
+msgid "Risk"
+msgstr ""
+
+msgid "Enforced on"
+msgstr ""
+
+msgid "Related systems"
+msgstr ""
+
+msgid "Issuer"
+msgstr ""
+
+msgid "Sign-in"
+msgstr ""
+
+msgid "Console"
+msgstr ""
+
+msgid "No related systems are configured."
+msgstr ""
+
+msgid "Other applications"
+msgstr ""
+
+msgid "Not enumerated by this application"
+msgstr ""
+
+msgid "Where scopes are enforced"
+msgstr ""
+
+msgid "MCP tools are gated per scope by the agentplane assembly. CLI commands authenticate the caller but are authorized by local access and do not check scopes; the user and token management commands are also authorized by local access."
+msgstr ""
+
+msgid "No scope required"
+msgstr ""
+
+msgid "user"
+msgstr ""
+
+msgid "agent"
+msgstr ""
+
+msgid "operator"
+msgstr ""
+
+msgid "anonymous"
+msgstr ""
+
+msgid "low"
+msgstr ""
+
+msgid "medium"
+msgstr ""
+
+msgid "high"
+msgstr ""
+
+msgid "Read schedules"
+msgstr ""
+
+msgid "Read your own schedules: get one, list, search, and see who you are."
+msgstr ""
+
+msgid "Write schedules"
+msgstr ""
+
+msgid "Create, update, complete and soft-delete your own schedules."
+msgstr ""
+
+msgid "Sign in to view the permission declaration."
+msgstr ""
+
+msgid "Manage your own schedules over MCP, scoped to the authenticated user."
+msgstr ""

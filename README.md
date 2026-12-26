@@ -91,6 +91,9 @@ cp .env.example .env
 | `RHOSOCIAL_SCHEDULE_BIND_HOST` / `_BIND_PORT` | 远程服务监听地址，默认 `127.0.0.1:8000` |
 | `RHOSOCIAL_SCHEDULE_PUBLIC_URL` | 对外可达 URL，即 OAuth 资源标识；非本地必须 HTTPS |
 | `RHOSOCIAL_SCHEDULE_ALLOWED_HOSTS` / `_ALLOWED_ORIGINS` | DNS rebinding 防护白名单 |
+| `RHOSOCIAL_SCHEDULE_IDENTITY_SYSTEM` / `_IDENTITY_OAUTH_ISSUER` / `_IDENTITY_OAUTH_AUDIENCE` / `_IDENTITY_OAUTH_JWKS_URI` | 身份体系（`local` / `agentplane`）与中心发行者坐标 |
+| `RHOSOCIAL_SCHEDULE_IDENTITY_ACCESS_COOKIE` / `_LOCALE_COOKIE` | `agentplane` 模式浏览器令牌 cookie（默认 `RHOSOCIAL_ACCESS`）与语言 cookie（默认 `RHOSOCIAL_LOCALE`） |
+| `RHOSOCIAL_SCHEDULE_IDENTITY_LOGIN_URL` / `_CONSOLE_URL` | 权限申告页的关联系统（登录入口 / 控制台），未配置则不显示 |
 
 `SCHEDULE_*` 这类无品牌前缀的旧名在本次发布仍作为别名接受，下个版本移除。
 
@@ -307,6 +310,19 @@ liveness 失败意味着重启容器，所以它不碰数据库：数据库故�
 无需令牌：`agentplane` 模式回答 200，列出中心发行者与 JWKS 地址；`local` 模式回答
 **404**——本服务自己签发令牌，没有可指路的授权服务器，发布一份指向不存在主机的文档
 只会让客户端白跑一次发现流程。
+
+### 权限申告页
+
+`GET /admin/permissions` 是本应用人类可读的权限申告，与上面那份机器可读清单同源
+（都来自 `auth.py` 的 scope 词表与 `permissions.py` 的目录）。页面逐条说明 scope
+允许什么、建议持有人、风险等级与生效工具，并列出本应用、关联系统与「本应用不枚举
+部署中的应用」；六种联合国工作语言随包交付，阿拉伯语为 RTL。
+
+访问策略：页面只读、不查业务库、不显示机密、不回源 console；因为没有定义 admin
+scope，任何已登录的浏览器账户都可查看。`local` 模式用登录面签发的会话 cookie 校验，
+未登录跳 `/auth/login`；`agentplane` 模式用同一套 JWKS 验签器本地校验
+`RHOSOCIAL_ACCESS` cookie，未登录回答 401。页面如实说明 scope 只在 MCP 面强制，
+CLI 命令由本地访问授权、不按 scope 拦截。
 
 ### 容器部署
 

@@ -1,0 +1,107 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: schedule-manager 0.2.0\n"
+"Language: ar\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Permissions"
+msgstr "الأذونات"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "ما يمكن أن يُطلب من هذا التطبيق، ومعنى كل إذن. تُنشر القائمة نفسها بصيغة مقروءة آليًا في بيان التطبيق."
+
+msgid "This application"
+msgstr "هذا التطبيق"
+
+msgid "Base URL"
+msgstr "العنوان الأساسي"
+
+msgid "Scopes"
+msgstr "النطاقات"
+
+msgid "Scope"
+msgstr "النطاق"
+
+msgid "What it allows"
+msgstr "ما يسمح به"
+
+msgid "Suggested holder"
+msgstr "الحامل المقترح"
+
+msgid "Risk"
+msgstr "الخطورة"
+
+msgid "Enforced on"
+msgstr "مكان التطبيق"
+
+msgid "Related systems"
+msgstr "الأنظمة المرتبطة"
+
+msgid "Issuer"
+msgstr "مُصدر الهوية"
+
+msgid "Sign-in"
+msgstr "تسجيل الدخول"
+
+msgid "Console"
+msgstr "وحدة التحكم"
+
+msgid "No related systems are configured."
+msgstr "لم تُهيأ أي أنظمة مرتبطة."
+
+msgid "Other applications"
+msgstr "تطبيقات أخرى"
+
+msgid "Not enumerated by this application"
+msgstr "لا يُعدد هذا التطبيق تطبيقات النشر"
+
+msgid "Where scopes are enforced"
+msgstr "أماكن فرض النطاقات"
+
+msgid "MCP tools are gated per scope by the agentplane assembly. CLI commands authenticate the caller but are authorized by local access and do not check scopes; the user and token management commands are also authorized by local access."
+msgstr "تُقيّد أدوات MCP لكل نطاق على حدة عبر تجميع agentplane. تتحقق أوامر CLI من هوية المستدعي لكنها تُصرّح عبر الوصول المحلي ولا تفحص النطاقات؛ كذلك تُصرّح أوامر إدارة user وtoken عبر الوصول المحلي."
+
+msgid "No scope required"
+msgstr "لا يتطلب نطاقًا"
+
+msgid "user"
+msgstr "مستخدم"
+
+msgid "agent"
+msgstr "وكيل"
+
+msgid "operator"
+msgstr "مشغّل"
+
+msgid "anonymous"
+msgstr "مجهول"
+
+msgid "low"
+msgstr "منخفضة"
+
+msgid "medium"
+msgstr "متوسطة"
+
+msgid "high"
+msgstr "عالية"
+
+msgid "Read schedules"
+msgstr "قراءة الجداول"
+
+msgid "Read your own schedules: get one, list, search, and see who you are."
+msgstr "قراءة جداولك الخاصة: جلب جدول واحد أو سرده أو البحث فيه أو معرفة هويتك."
+
+msgid "Write schedules"
+msgstr "كتابة الجداول"
+
+msgid "Create, update, complete and soft-delete your own schedules."
+msgstr "إنشاء جداولك الخاصة وتحديثها وإكمالها وحذفها حذفًا ناعمًا."
+
+msgid "Sign in to view the permission declaration."
+msgstr "سجّل الدخول لعرض بيان الأذونات."
+
+msgid "Manage your own schedules over MCP, scoped to the authenticated user."
+msgstr "إدارة جداولك الخاصة عبر MCP بمعزل عن هوية المستخدم المصادق عليه."

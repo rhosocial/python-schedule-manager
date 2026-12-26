@@ -64,6 +64,9 @@ there is no projection table between the two systems.
 
 ## Dependencies
 
+Every sibling below is a `git+https` direct reference in `pyproject.toml` (refs
+are listed in `AGENTS.md`), never a bare package name and never a local path.
+
 - `rhosocial-activerecord` — ORM (ActiveRecord pattern, Python)
 - `rhosocial-activerecord-postgres` — PostgreSQL backend (psycopg3)
 - `rhosocial-user` — identity rows, credentials, sessions, tokens, sign-in surface

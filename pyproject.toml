@@ -16,27 +16,34 @@ dependencies = [
     "mcp[cli]>=2.0",
     "python-dateutil>=2.9",
     "python-dotenv>=1.0",
-    "rhosocial-activerecord>=1.0.0.dev30,<2.0.0",
-    "rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0",
-    "rhosocial-agentplane[mcp]>=1.0.0.dev1",
+    # Siblings are git+https direct references, never a bare package name and
+    # never a local path: CI, the image and a developer's venv then resolve the
+    # same branch.  The two ORM refs move together -- a core/postgres mismatch
+    # fails at import.
+    "rhosocial-activerecord @ git+https://github.com/rhosocial/python-activerecord.git@feature/backend-suggestions",
+    "rhosocial-activerecord-postgres @ git+https://github.com/rhosocial/python-activerecord-postgres.git@feature/backend-suggestions",
+    # MCP transport, scope gate and JWKS verifier live in the framework's [mcp]
+    # extra, which also brings the SDK, PyJWT and httpx.
+    "rhosocial-agentplane[mcp] @ git+https://github.com/rhosocial/python-agentplane.git@main",
     # Identity rows (users / user_infos / password_auths / local_tokens) and
     # their verifiers come from the identity library; this service keeps none
-    # of its own.
-    "rhosocial-user>=1.0.0.dev1",
+    # of its own.  A direct reference for now: agentplane does not yet ship the
+    # ``local-identity`` extra that is meant to carry it.
+    "rhosocial-user @ git+https://github.com/rhosocial/python-user.git@main",
     "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
 # The standalone sign-in surface renders through FastAPI/Jinja2 and the shared
-# design system's stylesheets. ``rhosocial-webui`` is a sibling source and is
-# installed by local path in development (see the deployment notes); importing
-# the service without this extra still works until a local deployment builds
-# its sign-in page.
+# design system's stylesheets. ``rhosocial-webui`` is a private sibling, named
+# as a git+https reference for the same reason as the others; importing the
+# service without this extra still works until a local deployment builds its
+# sign-in page.
 web = [
     "fastapi",
     "jinja2>=3.1",
     "babel>=2.12",
-    "rhosocial-webui",
+    "rhosocial-webui @ git+https://github.com/rhosocial/agentplane-webui.git@main",
 ]
 test = [
     "pytest>=8.0",
@@ -66,10 +73,14 @@ schedule-manager-mcp = "schedule_manager.mcp_server:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-# The sign-in page extends this host's base shell, so it must ship with the
-# package the same way the library ships its own login template.
+# The sign-in page extends this host's base shell, and the permission page
+# renders its own six-language catalogues; both must ship with the package.
 [tool.setuptools.package-data]
-schedule_manager = ["templates/*.html"]
+schedule_manager = [
+    "templates/*.html",
+    "locales/messages.pot",
+    "locales/*/LC_MESSAGES/messages.po",
+]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

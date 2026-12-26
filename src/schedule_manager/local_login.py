@@ -98,6 +98,11 @@ class LocalIdentity:
         return AsyncUserAccountSource(status_model=AsyncUserInfo)
 
     @property
+    def config(self) -> LoginConfig:
+        """The deployment values this surface shares with host pages."""
+        return self._config
+
+    @property
     def surface(self) -> LocalLoginSurface:
         """The library router and its cookie verifier."""
         return self._surface
@@ -163,6 +168,13 @@ class LocalIdentity:
             """A bare origin is a human opening a browser: offer the sign-in page."""
             return RedirectResponse(self._surface.login_path, 303)
 
+        # ``from __future__ import annotations`` makes the runtime annotation a
+        # string, so FastAPI would otherwise treat ``request`` as a query field.
+        switch_locale.__annotations__ = {
+            "request": Request,
+            "tag": str,
+            "next_path": str,
+        }
         app.add_api_route(LOCALE_PATH, switch_locale, methods=["GET"])
         app.add_api_route("/", root, methods=["GET"])
         return app

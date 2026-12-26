@@ -1,0 +1,107 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: schedule-manager 0.2.0\n"
+"Language: ru\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Permissions"
+msgstr "Разрешения"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "Что можно запросить у этого приложения и что означает каждое разрешение. Та же таблица публикуется в машиночитаемом виде в манифесте приложения."
+
+msgid "This application"
+msgstr "Это приложение"
+
+msgid "Base URL"
+msgstr "Базовый URL"
+
+msgid "Scopes"
+msgstr "Области доступа"
+
+msgid "Scope"
+msgstr "Область доступа"
+
+msgid "What it allows"
+msgstr "Что разрешает"
+
+msgid "Suggested holder"
+msgstr "Рекомендуемый держатель"
+
+msgid "Risk"
+msgstr "Риск"
+
+msgid "Enforced on"
+msgstr "Где применяется"
+
+msgid "Related systems"
+msgstr "Связанные системы"
+
+msgid "Issuer"
+msgstr "Поставщик идентификации"
+
+msgid "Sign-in"
+msgstr "Вход"
+
+msgid "Console"
+msgstr "Консоль"
+
+msgid "No related systems are configured."
+msgstr "Связанные системы не настроены."
+
+msgid "Other applications"
+msgstr "Другие приложения"
+
+msgid "Not enumerated by this application"
+msgstr "Не перечисляются этим приложением"
+
+msgid "Where scopes are enforced"
+msgstr "Где применяются области доступа"
+
+msgid "MCP tools are gated per scope by the agentplane assembly. CLI commands authenticate the caller but are authorized by local access and do not check scopes; the user and token management commands are also authorized by local access."
+msgstr "Инструменты MCP проверяются по каждой области доступа сборкой agentplane. Команды CLI аутентифицируют вызывающего, но авторизуются локальным доступом и не проверяют области доступа; команды управления user и token также авторизуются локальным доступом."
+
+msgid "No scope required"
+msgstr "Область доступа не требуется"
+
+msgid "user"
+msgstr "пользователь"
+
+msgid "agent"
+msgstr "агент"
+
+msgid "operator"
+msgstr "оператор"
+
+msgid "anonymous"
+msgstr "аноним"
+
+msgid "low"
+msgstr "низкий"
+
+msgid "medium"
+msgstr "средний"
+
+msgid "high"
+msgstr "высокий"
+
+msgid "Read schedules"
+msgstr "Чтение расписаний"
+
+msgid "Read your own schedules: get one, list, search, and see who you are."
+msgstr "Чтение собственных расписаний: получить, перечислить, найти и узнать свою идентичность."
+
+msgid "Write schedules"
+msgstr "Запись расписаний"
+
+msgid "Create, update, complete and soft-delete your own schedules."
+msgstr "Создание, обновление, завершение и мягкое удаление собственных расписаний."
+
+msgid "Sign in to view the permission declaration."
+msgstr "Войдите, чтобы просмотреть декларацию разрешений."
+
+msgid "Manage your own schedules over MCP, scoped to the authenticated user."
+msgstr "Управление собственными расписаниями через MCP с изоляцией по аутентифицированному пользователю."

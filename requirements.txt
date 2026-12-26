@@ -1,16 +1,18 @@
 mcp[cli]>=2.0
 python-dateutil>=2.9
 python-dotenv>=1.0
-rhosocial-activerecord>=1.0.0.dev30,<2.0.0
-rhosocial-activerecord-postgres>=1.0.0.dev17,<2.0.0
-rhosocial-agentplane[mcp]>=1.0.0.dev1
-rhosocial-user>=1.0.0.dev1
+# Siblings mirror pyproject.toml: git+https direct references, never bare names
+# or local paths, so every install resolves the same branch.
+rhosocial-activerecord @ git+https://github.com/rhosocial/python-activerecord.git@feature/backend-suggestions
+rhosocial-activerecord-postgres @ git+https://github.com/rhosocial/python-activerecord-postgres.git@feature/backend-suggestions
+rhosocial-agentplane[mcp] @ git+https://github.com/rhosocial/python-agentplane.git@main
+rhosocial-user @ git+https://github.com/rhosocial/python-user.git@main
 uvicorn>=0.30
 # Standalone sign-in page (optional at runtime; required for a local deployment)
 fastapi
 jinja2>=3.1
 babel>=2.12
-rhosocial-webui
+rhosocial-webui @ git+https://github.com/rhosocial/agentplane-webui.git@main
 pytest>=8.0
 pytest-asyncio>=0.24
 pytest-cov>=5.0

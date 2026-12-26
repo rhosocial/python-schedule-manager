@@ -64,6 +64,12 @@ from .identity import current_user_id
 from .local_login import LocalIdentity
 from .manifest import ScheduleManifest
 from .models import Schedule
+from .permissions_web import (
+    ConsoleBrowserIdentity,
+    LocalBrowserIdentity,
+    PermissionPresenter,
+    PermissionsSurface,
+)
 
 MANIFEST_PATH = ScheduleManifest.PATH
 LIVE_PATH = ScheduleManifest.LIVE_PATH
@@ -279,6 +285,7 @@ class _Assembly:
 
     __slots__ = (
         "_local",
+        "_permissions",
         "identity",
         "resource",
         "server",
@@ -314,6 +321,7 @@ class _Assembly:
         #: scope gate share this exact object and a request verifies once.
         self.verifier = self.source
         self._local: LocalIdentity | None = None
+        self._permissions: PermissionsSurface | None = None
         self.server = MCPServer(
             "schedule-manager",
             instructions=(
@@ -346,6 +354,60 @@ class _Assembly:
         if self._local is None:
             self._local = LocalIdentity.from_config(get_login_config())
         return self._local
+
+    @property
+    def permissions_surface(self) -> PermissionsSurface:
+        """The read-only declaration page for this deployment's identity mode.
+
+        Built on first use for the same reason as ``local_identity``: a console
+        process must stay importable without a local session secret.  Only this
+        composition root branches on the mode; the page's presenter, template
+        and guard use one shape.
+        """
+        if self._permissions is None:
+            identity = self.identity
+            server = self.server_config
+            if identity.is_agentplane:
+                related = tuple(
+                    (name, value)
+                    for name, value in (
+                        ("Issuer", identity.issuer),
+                        ("Sign-in", identity.login_url),
+                        ("Console", identity.console_url),
+                    )
+                    if value
+                )
+                browser: LocalBrowserIdentity | ConsoleBrowserIdentity = ConsoleBrowserIdentity(
+                    self.verifier, cookie_name=identity.access_cookie
+                )
+                locale_cookie = identity.locale_cookie
+            else:
+                local = self.local_identity
+                if local is None:  # pragma: no cover - local mode always builds it
+                    raise RuntimeError("local mode must construct a local identity")
+                sign_in = f"{server.public_url.rstrip('/')}{local.surface.login_path}"
+                related = tuple(
+                    (name, value)
+                    for name, value in (
+                        ("Sign-in", sign_in),
+                        ("Console", identity.console_url),
+                    )
+                    if value
+                )
+                browser = LocalBrowserIdentity(
+                    local.session_verifier,
+                    cookie_name=local.config.cookie_name,
+                    login_path=local.surface.login_path,
+                )
+                locale_cookie = local.config.locale_cookie_name
+            presenter = PermissionPresenter(
+                public_url=server.public_url,
+                related=related,
+                locale_cookie=locale_cookie,
+                cookie_secure=server.scheme == "https",
+            )
+            self._permissions = PermissionsSurface(presenter, browser)
+        return self._permissions
 
     def service_config(self) -> ServiceConfig:
         """This service's MCP description: vocabulary, tool map, resource.
@@ -393,12 +455,16 @@ class _Assembly:
             self.server_config,
             self.identity,
         )
+        # The declaration page sits outside the MCP assembly, so it cannot be
+        # acquired by a request the gate would refuse; every MCP path is passed
+        # through untouched.
+        inner = self.permissions_surface.gateway(endpoints)
         local = self.local_identity
         if local is None:
-            return endpoints
+            return inner
         # A human opening a browser on this origin gets the library's sign-in
         # page; every MCP path still goes to the assembly untouched.
-        return local.gateway(endpoints)
+        return local.gateway(inner)
 
 
 ASSEMBLY = _Assembly()

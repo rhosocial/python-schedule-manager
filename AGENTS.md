@@ -18,6 +18,23 @@ and constructs no local identity at all.
 - `python-dateutil` for RFC 5545 RRULE parsing
 - FastAPI/Jinja2/Babel + `rhosocial-webui` only for the standalone sign-in page
 
+Every sibling is a `git+https` direct reference in `pyproject.toml`, never a
+bare package name and never a local path, so CI, the image and a developer's
+venv resolve the same branch:
+
+| distribution | ref |
+|---|---|
+| `rhosocial-activerecord` | `feature/backend-suggestions` |
+| `rhosocial-activerecord-postgres` | `feature/backend-suggestions` |
+| `rhosocial-agentplane[mcp]` | `main` |
+| `rhosocial-user` | `main` |
+| `rhosocial-webui` (`web` extra) | `main` |
+
+The two ORM refs move together: a core/postgres mismatch fails at import.
+`rhosocial-user` and `rhosocial-webui` live in private repositories, so a
+workflow that installs them needs the checkout-credential rewrite described
+under "Identity and dependency direction".
+
 ## Architecture
 
 ```
@@ -30,6 +47,9 @@ src/schedule_manager/
 ├── accounts.py     # LocalAccounts: rhosocial.user rows (create, deactivate, tokens)
 ├── credentials.py  # one credential source per identity system (+ pooled adapter)
 ├── local_login.py  # LocalIdentity: the library's sign-in surface, mounted
+├── permissions.py  # human-readable scope declarations + six-language locale negotiation
+├── permissions_web.py  # /admin/permissions: read-only browser surface, both identity modes
+├── locales/        # six UN working languages for the permission page
 ├── models/         # ActiveRecord models this service owns
 │   ├── base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin
 │   └── schedule.py # Schedule
@@ -38,7 +58,7 @@ src/schedule_manager/
 │   ├── queries.py  # one named expression per statement (CLI-executable)
 │   ├── migrations.py # CreateSchema: applies them in order
 │   └── __init__.py # ordering metadata + programmatic apply for tests
-├── templates/      # base.html: the shell the library's login page extends
+├── templates/      # base.html shell + permissions.html declaration page
 ├── mcp_server.py   # Streamable HTTP MCP server (+ surface gateway in local mode)
 ├── cli.py          # CLI entry point
 └── setup_db.py     # schema bootstrap
@@ -133,6 +153,100 @@ cross-user data leak.
     credential check is the JWT alone, and `whoami` answers from the token. The
     `local` rows exist for standalone deployments and their management commands;
     a console deployment must serve every tool without them.
+
+## Identity and dependency direction
+
+Identity is agentplane's capability, not this service's private assembly. Under
+the family norm a domain application injects four things and nothing else — the
+row owner (`(issuer, subject)` → this application's row), the scope table, the
+evidence threshold, and the action binding — while a deployment picks one of the
+framework's two full implementations (`ConsoleIdentityProvider`,
+`LocalIdentityProvider`) at assembly time. The framework does not ship
+`identity/` yet, so this service still wires its own credential source per mode
+in `credentials.py`; when it lands, that wiring becomes an injection and the four
+pieces stay where they are. `_Assembly` in `mcp_server.py` is the only place that
+branches on the mode, and the only place that decides whether a local identity is
+constructed at all. Tools, `identity.current_user_id()` and the CLI see a
+principal, never a mode.
+
+The evidence threshold this service injects is **none**: no action here needs a
+fresh or strong re-authentication, because no action here hands out a credential.
+
+- **Dependency direction is one way**: `rhosocial.user` (library) ←
+  `rhosocial-agentplane` ← this service. `rhosocial.user` must never import
+  agentplane or a domain application. This service must never import
+  `rhosocial.agentplane_console`: the console consumes the framework, it is not
+  something a domain application depends on.
+- **No request-path round trip**: authorization is decided here (the scope table
+  plus `UserScopedQuery`); a credential is judged locally — JWKS in
+  `agentplane` mode, `local_tokens` plus the account row in `local` mode. No
+  request path calls the issuer or the console.
+- **`rhosocial-user` is a direct dependency for now**: `local` is the default
+  mode and its identity rows are part of the schema this service provisions, so
+  `db.py`, `schema/queries.py`, `accounts.py` and `local_login.py` import it
+  (the last three at module level). The norm is that a domain application
+  declares only agentplane and receives `rhosocial.user` through agentplane's
+  `local-identity` extra; that extra does not exist yet, so the declaration stays
+  and moves out when it lands.
+- **Checkout credentials in CI**: a workflow that installs the private siblings
+  rewrites the GitHub URL before `pip install`, reusing the one token secret that
+  workflow defines and inventing no second one:
+  `git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/"`.
+  A public sibling needs no rewrite. This repository has no workflows yet; when
+  it gets them, that step is what lets `pip install -e ".[dev]"` resolve
+  `pyproject.toml` as written, so no sibling is ever checked out by local path.
+- **No User Task mechanism.** Nothing an Agent can ask for here needs a human's
+  own session: schedules are edited by the user who owns them, and accounts and
+  tokens are provisioned by the operator's CLI, which is not reachable as a tool.
+  If such an action ever appears (browser-side token rotation is the obvious
+  candidate), it is built as a User Task — one action, one read-only target, the
+  Agent's bounded intent marked unverified, a TTL, and completion read back from
+  the task row — never as a delegated / authorization link.
+
+## Permission declaration
+
+This service defines permissions (`schedule.schedules:read` and
+`schedule.schedules:write`), so it declares them twice from one source.
+
+1. **Machine-readable**: `ScheduleManifest.permissions` is generated from
+   `auth.SCOPES` and published at `/.well-known/agent-app.json`. A new scope is
+   added to `auth.py` first, then declared in `permissions.py`; the manifest
+   takes its six-language labels from that same catalogue, so neither the names
+   nor the translations live in a second list.
+2. **Human-readable**: `GET /admin/permissions`, mounted on this service's own
+   origin in both identity modes:
+   - `local` verifies the host-only signed session cookie from
+     `LocalLoginSurface` through that surface's own `session_verifier`; an
+     unsigned-in browser is sent to `/auth/login?next=/admin/permissions`.
+   - `agentplane` verifies the shared access-token cookie
+     (`<BRAND>_SCHEDULE_IDENTITY_ACCESS_COOKIE`, default `RHOSOCIAL_ACCESS`)
+     through the same `JwtTokenVerifier` / cached JWKS as the MCP gate — no
+     issuer or console round trip, no local account table; an unsigned-in
+     browser gets `401`.
+   - **Access policy**: no admin scope exists in `auth.SCOPES`, so any
+     signed-in browser account may read the page. It is read-only, performs no
+     query of its own (only the shared verifier checks the account row in
+     `local` mode), displays no credential and never calls the console.
+   - Each scope row shows what it allows, the suggested holder, the risk and
+     the tools enforcing it (derived from `auth.TOOL_SCOPES`). The page also
+     names this application, related systems (issuer / sign-in / console from
+     config), and states explicitly that it does not enumerate other
+     applications of the deployment (no registry exists).
+   - **Honesty about enforcement**: scopes are enforced only on MCP tools by
+     agentplane's assembly; CLI commands authenticate but are authorised by
+     local access and do not check scopes. The `user` / `token` management
+     commands likewise are not named scopes. The page says so rather than
+     claiming a CLI scope gate that does not exist.
+   - UI strings and scope sentences ship in the six UN working languages
+     (`en` / `zh_CN` / `ar` / `fr` / `ru` / `es`) under `locales/`; Arabic
+     renders `<html dir="rtl">`.
+3. **Same source**: the page and the manifest read the same scope table and the
+   same tool map. `tests/test_permissions.py` asserts every scope has a
+   declaration, every tool maps to a declared scope, no declaration is an
+   orphan, all six catalogues load and the page renders (including Arabic RTL).
+4. **Deployment consistency**: where a deployment provisions the issuer's
+   client-scope catalogue, it is generated from the manifest — never hand-written
+   in a realm file or a deploy script.
 
 ## Rules
 

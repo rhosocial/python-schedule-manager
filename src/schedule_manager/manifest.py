@@ -16,7 +16,6 @@ permission outside the app id -- from being published silently.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from pydantic import (
@@ -29,7 +28,8 @@ from pydantic import (
 )
 
 from . import __version__
-from .auth import APP_ID, READ, SCOPES, WRITE
+from .auth import APP_ID, SCOPES
+from .permissions import PermissionCatalogue
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .config import IdentityConfig
@@ -215,16 +215,21 @@ class ScheduleManifest:
     LIVE_PATH = "/livez"
     READY_PATH = "/readyz"
 
-    PERMISSION_LABELS: Mapping[str, Mapping[str, str]] = {
-        READ: {"en": "Read schedules"},
-        WRITE: {"en": "Write schedules"},
-    }
-
     @classmethod
     def permissions(cls) -> tuple[PermissionDescriptor, ...]:
-        """One descriptor per scope, in the vocabulary's order."""
+        """One descriptor per scope, with labels from the human-readable catalogue.
+
+        The six-language labels live beside the scope table in
+        :mod:`schedule_manager.permissions`, so the manifest never keeps a
+        second list of permission names or translations.
+        """
+        catalogue = PermissionCatalogue()
+        labels = {locale: catalogue.permission_labels(locale) for locale in cls.LANGUAGES}
         return tuple(
-            PermissionDescriptor(name=scope, label=dict(cls.PERMISSION_LABELS[scope]))
+            PermissionDescriptor(
+                name=scope,
+                label={locale: labels[locale][scope] for locale in cls.LANGUAGES},
+            )
             for scope in SCOPES
         )
 

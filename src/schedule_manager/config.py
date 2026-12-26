@@ -500,6 +500,10 @@ IDENTITY_ISSUER_FIELD = "IDENTITY_OAUTH_ISSUER"
 IDENTITY_AUDIENCE_FIELD = "IDENTITY_OAUTH_AUDIENCE"
 IDENTITY_JWKS_FIELD = "IDENTITY_OAUTH_JWKS_URI"
 IDENTITY_RESOURCE_FIELD = "IDENTITY_RESOURCE"
+IDENTITY_ACCESS_COOKIE_FIELD = "IDENTITY_ACCESS_COOKIE"
+IDENTITY_LOCALE_COOKIE_FIELD = "IDENTITY_LOCALE_COOKIE"
+IDENTITY_LOGIN_URL_FIELD = "IDENTITY_LOGIN_URL"
+IDENTITY_CONSOLE_URL_FIELD = "IDENTITY_CONSOLE_URL"
 
 IDENTITY_FIELDS = (
     IDENTITY_SYSTEM_FIELD,
@@ -507,8 +511,17 @@ IDENTITY_FIELDS = (
     IDENTITY_AUDIENCE_FIELD,
     IDENTITY_JWKS_FIELD,
     IDENTITY_RESOURCE_FIELD,
+    IDENTITY_ACCESS_COOKIE_FIELD,
+    IDENTITY_LOCALE_COOKIE_FIELD,
+    IDENTITY_LOGIN_URL_FIELD,
+    IDENTITY_CONSOLE_URL_FIELD,
     PUBLIC_URL_FIELD,
 )
+
+#: Browser cookie carrying the shared identity plane's access token in
+#: ``agentplane`` mode, and the language remembered by the permission page.
+DEFAULT_ACCESS_COOKIE = "RHOSOCIAL_ACCESS"
+DEFAULT_LOCALE_COOKIE = "RHOSOCIAL_LOCALE"
 
 
 @dataclass(frozen=True)
@@ -540,6 +553,14 @@ class IdentityConfig:
     #: :meth:`resource_url`), which is what a deployment that never set
     #: ``<BRAND>_SCHEDULE_IDENTITY_RESOURCE`` wants.
     resource: str = ""
+    #: Browser cookies of the ``agentplane`` web surface: the shared access
+    #: token (verified locally with the same JWKS as MCP) and the language
+    #: remembered by the permission page.
+    access_cookie: str = DEFAULT_ACCESS_COOKIE
+    locale_cookie: str = DEFAULT_LOCALE_COOKIE
+    #: Related systems the permission page names, when the deployment has them.
+    login_url: str = ""
+    console_url: str = ""
 
     def __post_init__(self) -> None:
         if self.system not in IDENTITY_SYSTEMS:
@@ -555,6 +576,10 @@ class IdentityConfig:
                 f"{_variable(IDENTITY_RESOURCE_FIELD)}={self.resource!r} is not an "
                 "absolute http(s) URL"
             )
+        if not self.access_cookie.strip():
+            raise DatabaseError(f"{_variable(IDENTITY_ACCESS_COOKIE_FIELD)} is empty")
+        if not self.locale_cookie.strip():
+            raise DatabaseError(f"{_variable(IDENTITY_LOCALE_COOKIE_FIELD)} is empty")
         if self.system == IDENTITY_AGENTPLANE:
             if not self.issuer.strip():
                 raise DatabaseError(
@@ -615,6 +640,10 @@ def get_identity_config() -> IdentityConfig:
         resource=(
             (names.lookup(IDENTITY_RESOURCE_FIELD) or "").strip() or server.mcp_path
         ),
+        access_cookie=names.text(IDENTITY_ACCESS_COOKIE_FIELD, DEFAULT_ACCESS_COOKIE),
+        locale_cookie=names.text(IDENTITY_LOCALE_COOKIE_FIELD, DEFAULT_LOCALE_COOKIE),
+        login_url=names.text(IDENTITY_LOGIN_URL_FIELD, ""),
+        console_url=names.text(IDENTITY_CONSOLE_URL_FIELD, ""),
     )
 
 
@@ -629,9 +658,6 @@ DEFAULT_SESSION_COOKIE = "schedule_session"
 #: The double-submit CSRF cookie.  The shared identity plane uses one name, so a
 #: token minted by another surface of the same site is accepted here.
 DEFAULT_CSRF_COOKIE = "csrf_token"
-
-#: The reader's remembered language, read by the login surface.
-DEFAULT_LOCALE_COOKIE = "RHOSOCIAL_LOCALE"
 
 #: Lifetime of a signed session cookie, in seconds, unless the deployment says
 #: otherwise.

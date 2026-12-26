@@ -1,0 +1,107 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: schedule-manager 0.2.0\n"
+"Language: zh_CN\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Permissions"
+msgstr "权限"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "本应用可以被要求做什么，以及每项权限的含义。同一张表也以机器可读形式发布在应用清单中。"
+
+msgid "This application"
+msgstr "本应用"
+
+msgid "Base URL"
+msgstr "基址"
+
+msgid "Scopes"
+msgstr "权限范围"
+
+msgid "Scope"
+msgstr "权限范围"
+
+msgid "What it allows"
+msgstr "允许的操作"
+
+msgid "Suggested holder"
+msgstr "建议持有人"
+
+msgid "Risk"
+msgstr "风险"
+
+msgid "Enforced on"
+msgstr "生效位置"
+
+msgid "Related systems"
+msgstr "关联系统"
+
+msgid "Issuer"
+msgstr "身份发行者"
+
+msgid "Sign-in"
+msgstr "登录入口"
+
+msgid "Console"
+msgstr "控制台"
+
+msgid "No related systems are configured."
+msgstr "未配置关联系统。"
+
+msgid "Other applications"
+msgstr "其它应用"
+
+msgid "Not enumerated by this application"
+msgstr "本应用不枚举部署中的应用"
+
+msgid "Where scopes are enforced"
+msgstr "权限范围的强制位置"
+
+msgid "MCP tools are gated per scope by the agentplane assembly. CLI commands authenticate the caller but are authorized by local access and do not check scopes; the user and token management commands are also authorized by local access."
+msgstr "MCP 工具由 agentplane 装配按 scope 逐个拦截。CLI 命令会验证调用者身份，但由本地访问授权，不检查 scope；user 与 token 管理命令同样由本地访问授权。"
+
+msgid "No scope required"
+msgstr "无需 scope"
+
+msgid "user"
+msgstr "用户"
+
+msgid "agent"
+msgstr "Agent"
+
+msgid "operator"
+msgstr "操作员"
+
+msgid "anonymous"
+msgstr "匿名"
+
+msgid "low"
+msgstr "低"
+
+msgid "medium"
+msgstr "中"
+
+msgid "high"
+msgstr "高"
+
+msgid "Read schedules"
+msgstr "读取日程"
+
+msgid "Read your own schedules: get one, list, search, and see who you are."
+msgstr "读取自己的日程：获取单条、列出、搜索以及查看当前身份。"
+
+msgid "Write schedules"
+msgstr "写入日程"
+
+msgid "Create, update, complete and soft-delete your own schedules."
+msgstr "创建、更新、完成和软删除自己的日程。"
+
+msgid "Sign in to view the permission declaration."
+msgstr "请登录后查看权限申告。"
+
+msgid "Manage your own schedules over MCP, scoped to the authenticated user."
+msgstr "通过 MCP 管理自己的日程，按已认证用户隔离。"

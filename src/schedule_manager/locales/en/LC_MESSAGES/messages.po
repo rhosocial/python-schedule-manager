@@ -1,0 +1,107 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: schedule-manager 0.2.0\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Permissions"
+msgstr "Permissions"
+
+msgid "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+msgstr "What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest."
+
+msgid "This application"
+msgstr "This application"
+
+msgid "Base URL"
+msgstr "Base URL"
+
+msgid "Scopes"
+msgstr "Scopes"
+
+msgid "Scope"
+msgstr "Scope"
+
+msgid "What it allows"
+msgstr "What it allows"
+
+msgid "Suggested holder"
+msgstr "Suggested holder"
+
+msgid "Risk"
+msgstr "Risk"
+
+msgid "Enforced on"
+msgstr "Enforced on"
+
+msgid "Related systems"
+msgstr "Related systems"
+
+msgid "Issuer"
+msgstr "Issuer"
+
+msgid "Sign-in"
+msgstr "Sign-in"
+
+msgid "Console"
+msgstr "Console"
+
+msgid "No related systems are configured."
+msgstr "No related systems are configured."
+
+msgid "Other applications"
+msgstr "Other applications"
+
+msgid "Not enumerated by this application"
+msgstr "Not enumerated by this application"
+
+msgid "Where scopes are enforced"
+msgstr "Where scopes are enforced"
+
+msgid "MCP tools are gated per scope by the agentplane assembly. CLI commands authenticate the caller but are authorized by local access and do not check scopes; the user and token management commands are also authorized by local access."
+msgstr "MCP tools are gated per scope by the agentplane assembly. CLI commands authenticate the caller but are authorized by local access and do not check scopes; the user and token management commands are also authorized by local access."
+
+msgid "No scope required"
+msgstr "No scope required"
+
+msgid "user"
+msgstr "user"
+
+msgid "agent"
+msgstr "agent"
+
+msgid "operator"
+msgstr "operator"
+
+msgid "anonymous"
+msgstr "anonymous"
+
+msgid "low"
+msgstr "low"
+
+msgid "medium"
+msgstr "medium"
+
+msgid "high"
+msgstr "high"
+
+msgid "Read schedules"
+msgstr "Read schedules"
+
+msgid "Read your own schedules: get one, list, search, and see who you are."
+msgstr "Read your own schedules: get one, list, search, and see who you are."
+
+msgid "Write schedules"
+msgstr "Write schedules"
+
+msgid "Create, update, complete and soft-delete your own schedules."
+msgstr "Create, update, complete and soft-delete your own schedules."
+
+msgid "Sign in to view the permission declaration."
+msgstr "Sign in to view the permission declaration."
+
+msgid "Manage your own schedules over MCP, scoped to the authenticated user."
+msgstr "Manage your own schedules over MCP, scoped to the authenticated user."

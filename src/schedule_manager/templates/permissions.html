@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{# src/schedule_manager/templates/permissions.html #}
+{#
+  The human-readable half of the permission declaration.
+
+  Every row is rendered from the same scope vocabulary and tool map that the MCP
+  gate enforces; the sentences behind the names come from permissions.py.  The
+  page is read-only: no form, no database lookup, no credential on display.
+#}
+{% block content %}
+<p class="page-subtitle">
+  {{ gettext("What this application can be asked to do, and what each permission means. The same table is published machine-readably in the application manifest.") }}
+</p>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("This application") }}</h2>
+  <p><strong>{{ page.application.id }}</strong> — {{ gettext(page.application.purpose) }}</p>
+  <p class="muted">{{ gettext("Base URL") }}: <code>{{ page.application.base }}</code></p>
+</section>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("Scopes") }}</h2>
+  <table class="table">
+    <thead>
+      <tr>
+        <th scope="col">{{ gettext("Scope") }}</th>
+        <th scope="col">{{ gettext("What it allows") }}</th>
+        <th scope="col">{{ gettext("Suggested holder") }}</th>
+        <th scope="col">{{ gettext("Risk") }}</th>
+        <th scope="col">{{ gettext("Enforced on") }}</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in page.rows %}
+      <tr>
+        <td><code>{{ row.scope }}</code><br><span class="muted">{{ gettext(row.label) }}</span></td>
+        <td>{{ gettext(row.allows) }}</td>
+        <td>{{ gettext(row.holder) }}</td>
+        <td>{{ gettext(row.risk) }}</td>
+        <td>
+          {% for tool in row.tools %}<code>{{ tool }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+          {% for surface in row.surfaces %}<br><span class="muted"><code>{{ surface }}</code></span>{% endfor %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</section>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("Where scopes are enforced") }}</h2>
+  <p>{{ gettext(page.enforcement_note) }}</p>
+  {% if page.unscoped_tools %}
+  <p class="muted">{{ gettext("No scope required") }}:
+    {% for tool in page.unscoped_tools %}<code>{{ tool }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+  </p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("Related systems") }}</h2>
+  {% if page.related %}
+  <ul class="plain-list">
+    {% for name, value in page.related %}
+    <li><span class="muted">{{ gettext(name) }}</span>: <code>{{ value }}</code></li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">{{ gettext("No related systems are configured.") }}</p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2 class="card__title">{{ gettext("Other applications") }}</h2>
+  {% if page.registry_available %}
+  <ul class="plain-list">
+    {% for app in page.other_apps %}
+    <li><strong>{{ app.name }}</strong> — {{ app.purpose }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="empty">{{ gettext("Not enumerated by this application") }}</p>
+  {% endif %}
+</section>
+{% endblock %}
