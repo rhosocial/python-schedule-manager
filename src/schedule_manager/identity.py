@@ -25,20 +25,35 @@ without creating a cycle.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextvars import ContextVar, Token
-from typing import Any
+from typing import Any, Protocol
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 
 from .errors import Unauthenticated
 
-_cli_principal: ContextVar[Any | None] = ContextVar(
+
+class PrincipalLike(Protocol):
+    """The identity both credential systems yield, as this CLI reads it.
+
+    agentplane's ``Principal`` and ``rhosocial.user``'s ``LocalTokenPrincipal``
+    carry the same attribute names on purpose; naming them here is what lets the
+    CLI be written once and read typed attributes instead of probing for them.
+    """
+
+    subject: str
+    scopes: frozenset
+    claims: Mapping[str, Any]
+
+
+_cli_principal: ContextVar[PrincipalLike | None] = ContextVar(
     "schedule_cli_principal", default=None
 )
 _cli_token: ContextVar[str | None] = ContextVar("schedule_cli_token", default=None)
 
 
-def set_cli_principal(principal: Any, token: str) -> tuple[Token, Token]:
+def set_cli_principal(principal: PrincipalLike, token: str) -> tuple[Token, Token]:
     """Bind the verified ``principal`` and the ``token`` it came from.
 
     Either identity system's principal is accepted: agentplane's ``Principal``
@@ -59,7 +74,7 @@ def reset_cli_identity(tokens: tuple[Token, Token]) -> None:
     _cli_token.reset(token_reset)
 
 
-def current_cli_principal() -> Any | None:
+def current_cli_principal() -> PrincipalLike | None:
     """Return the principal this CLI process authenticated as, if any."""
     return _cli_principal.get()
 

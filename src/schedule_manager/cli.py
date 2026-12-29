@@ -87,7 +87,7 @@ def _human(data: dict) -> str:
 
 
 def _emit(data: dict) -> None:
-    if getattr(_ARGS, "human", False):
+    if _ARGS.human:
         print(_human(data))
         sys.exit(EXIT_OK)
     _ok(data)
@@ -172,7 +172,7 @@ async def _init(args: argparse.Namespace) -> AsyncBackendPool | None:
         return pool
 
     try:
-        token = getattr(args, "token", None) or get_token()
+        token = args.token or get_token()
     except DatabaseError as e:
         _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
         return None
@@ -238,7 +238,7 @@ async def _cmd_whoami(args: argparse.Namespace) -> None:
     if identity.is_agentplane:
         # No local account to read: the subject is the owner key, and the
         # display name is whatever the console directory put in the token.
-        claims = getattr(principal, "claims", {}) or {}
+        claims = (principal.claims if principal is not None else None) or {}
         username = next(
             (
                 str(claims[name])
@@ -266,7 +266,7 @@ async def _cmd_whoami(args: argparse.Namespace) -> None:
     }
     if profile is not None:
         data["email"] = profile.email
-    if getattr(args, "human", False):
+    if args.human:
         print(_human(data))
         sys.exit(EXIT_OK)
     _ok(data)
@@ -354,7 +354,7 @@ async def _cmd_delete(args: argparse.Namespace) -> None:
         return
     await s.delete()
     data = {"deleted": {"id": args.id}}
-    if getattr(args, "human", False):
+    if args.human:
         print(_human(data))
         sys.exit(EXIT_OK)
     _ok(data)
@@ -854,8 +854,8 @@ async def _run(args: argparse.Namespace) -> None:
     if not args.command:
         _err("MISSING_COMMAND", "No command specified. Use --help for usage.", EXIT_ARGS)
     if args.command in MANAGEMENT_COMMANDS:
-        attr = "user_command" if args.command == "user" else "token_command"
-        if not getattr(args, attr, None):
+        subcommand = args.user_command if args.command == "user" else args.token_command
+        if not subcommand:
             _err(
                 "MISSING_COMMAND",
                 f"'{args.command}' needs a subcommand. Use --help.",
@@ -885,7 +885,7 @@ async def _run(args: argparse.Namespace) -> None:
         async with connection(pool):
             if args.command not in MANAGEMENT_COMMANDS:
                 try:
-                    token = getattr(args, "token", None) or get_token()
+                    token = args.token or get_token()
                 except DatabaseError as e:
                     _err("CONFIG_ERROR", str(e), EXIT_GENERAL)
                     return
