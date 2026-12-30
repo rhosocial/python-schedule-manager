@@ -57,3 +57,6 @@ ENV/
 *.swo
 *~
 .claude/plan/
+
+# Worktrees (local dev workspaces, not part of the repository)
+.worktree/
