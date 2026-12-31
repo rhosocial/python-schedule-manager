@@ -1,0 +1,25 @@
+# requirements-ci.txt
+#
+# The one install the CI job runs.
+#
+# pyproject.toml already declares the siblings as git+https references, but the
+# refs this project needs are branches still in development: no published
+# release carries them. Pinning them here makes the job's resolution explicit
+# and keeps it in one file, next to the editable install that reads the same
+# declarations. Every sibling below is a public repository, so the install is
+# the command a contributor runs, with no checkout credential.
+#
+# The two ORM refs move together -- a core/postgres mismatch fails at import.
+rhosocial-activerecord @ git+https://github.com/rhosocial/python-activerecord.git@feature/backend-suggestions
+rhosocial-activerecord-postgres @ git+https://github.com/rhosocial/python-activerecord-postgres.git@feature/backend-suggestions
+
+# Identity rows, password credentials, signed sessions and local tokens. The
+# service imports it directly: agentplane does not ship the `local-identity`
+# extra that is meant to carry it yet.
+rhosocial-user @ git+https://github.com/rhosocial/python-user.git@main
+
+# The package itself. `test` is the extra that carries pytest / pytest-asyncio /
+# pytest-cov / httpx / aiosqlite / fastapi (the offline identity flow drives the
+# ASGI apps on an in-memory SQLite test backend); `dev` carries the lint tool
+# chain. One install for both halves of the job.
+-e .[test,dev]

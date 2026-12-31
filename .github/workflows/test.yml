@@ -1,0 +1,129 @@
+# .github/workflows/test.yml
+#
+# The suite on the interpreter the project runs, against a PostgreSQL 18
+# service container.
+#
+# Triggers: `main` and `release/**` run on their own (push and pull request);
+# any other branch is manual via workflow_dispatch, so a feature branch does not
+# spend CI minutes on every push.
+#
+# Dependency sources: requirements-ci.txt pins the sibling branches still in
+# development -- no release carries them -- and then installs this package with
+# its test and dev extras, so the job is one install. Every sibling is a public
+# repository: no checkout credential is involved, and the install is the
+# command a contributor runs.
+#
+# The suite has two halves: contract tests that need no database, and live
+# tests that read the PostgreSQL this job provides. `conftest.db_config` skips
+# the live files when the host is unreachable, which is what keeps the offline
+# suite runnable anywhere -- but in this job the host is a service container, so
+# a skip means the connection variables are wrong and the suite stopped
+# covering anything. The last step turns that case into a failure.
+
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  pull_request:
+    branches:
+      - main
+      - 'release/**'
+  workflow_dispatch:
+
+concurrency:
+  # A newer push supersedes an in-flight run: the old one is testing code that
+  # no longer exists.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python 3.14, PostgreSQL 18
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: schedule_manager_test
+        ports:
+          - 5432:5432
+        # GitHub waits for this before the first step runs. The explicit
+        # pg_isready below covers the gap between that and the tests, and it
+        # is the only place that says "the server the tests will use is up".
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      # config.py resolves every setting from <BRAND>_SCHEDULE_* environment
+      # names, and tests/conftest.py builds its live connection config through
+      # get_db_config() from the same variables. This project has no scenario
+      # file to generate: the environment is the configuration.
+      RHOSOCIAL_SCHEDULE_DB_HOST: 127.0.0.1
+      RHOSOCIAL_SCHEDULE_DB_PORT: '5432'
+      RHOSOCIAL_SCHEDULE_DB_NAME: schedule_manager_test
+      RHOSOCIAL_SCHEDULE_DB_USER: postgres
+      RHOSOCIAL_SCHEDULE_DB_PASSWORD: postgres
+      # The schema every statement is qualified with. The tests create it
+      # through the same named queries the deploy step applies, so nothing
+      # provisions it before pytest.
+      RHOSOCIAL_SCHEDULE_DB_SCHEMA: schedule
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python 3.14
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: |
+            requirements-ci.txt
+            pyproject.toml
+
+      - name: Install the package and its pinned siblings
+        # One install: requirements-ci.txt carries the sibling pins and the
+        # editable install with its extras. pyproject.toml declares the same
+        # refs, so a developer, the image and CI resolve the same branches.
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-ci.txt
+
+      - name: Install the PostgreSQL client and wait for the service
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes postgresql-client
+          until pg_isready -h 127.0.0.1 -p 5432 -U postgres; do
+            echo "Waiting for postgres..."
+            sleep 2
+          done
+          echo "postgres is ready"
+
+      - name: Run the suite
+        # The load benchmark is opt-in (SCHEDULE_BENCH=1) and stays skipped here:
+        # it saturates the database and belongs to a manual run. -rs prints every
+        # skip reason, which the next step reads.
+        run: |
+          python -m pytest tests -q -rs | tee pytest.log
+
+      - name: Fail when the live suites skipped
+        # A skip in this job is not a pass: the PostgreSQL host is a service
+        # container, so "unreachable" or "no configuration" means the suite
+        # quietly stopped covering the database half.
+        run: |
+          if grep -qiE 'no PostgreSQL configuration|PostgreSQL at .* is unreachable' pytest.log; then
+            echo '::error::the PostgreSQL-backed suites skipped; the service container was not reached'
+            exit 1
+          fi
