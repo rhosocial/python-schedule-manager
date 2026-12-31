@@ -10,10 +10,10 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 from rhosocial.activerecord.backend.named_expression import resolve_named_expression
-from rhosocial.user.identity.models import AsyncUser
-from rhosocial.user.identity.password import AsyncPasswordAuth
-from rhosocial.user.identity.profile import AsyncUserInfo
-from rhosocial.user.identity.token import AsyncLocalToken
+from rhosocial.user.models.identity.models import AsyncUser
+from rhosocial.user.models.identity.password import AsyncPasswordAuth
+from rhosocial.user.models.identity.profile import AsyncUserInfo
+from rhosocial.user.models.identity.token import AsyncLocalToken
 
 from schedule_manager.auth import SCOPES, ScopeVocabulary
 from schedule_manager.config import ServerConfig

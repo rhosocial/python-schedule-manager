@@ -92,7 +92,7 @@ class LocalIdentity:
         account source refuses any status but ``active`` — the same rule the
         token verifier applies on the MCP path.
         """
-        from rhosocial.user.identity.profile import AsyncUserInfo
+        from rhosocial.user.models.identity.profile import AsyncUserInfo
         from rhosocial.user.identity.session import AsyncUserAccountSource
 
         return AsyncUserAccountSource(status_model=AsyncUserInfo)

@@ -7,7 +7,7 @@ service needs — create an account with a login name and password, deactivate
 it, rotate its password, issue and revoke an opaque MCP token — is a thin
 domain layer over the library's helpers.  Nothing here writes to a table of its
 own, and nothing here re-implements a credential check: the verifier on the
-request path is ``rhosocial.user.identity.token.AsyncLocalTokenVerifier``.
+request path is ``rhosocial.user.models.identity.token.AsyncLocalTokenVerifier``.
 
 Every method is asynchronous because the library's twins are async and the CLI,
 the server and the tests all run on one event loop.  There is no synchronous
@@ -21,9 +21,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from rhosocial.activerecord.backend.errors import IntegrityError
-from rhosocial.user.identity.models import AsyncUser
-from rhosocial.user.identity.password import set_password_async
-from rhosocial.user.identity.profile import (
+from rhosocial.user.models.identity.models import AsyncUser
+from rhosocial.user.models.identity.password import set_password_async
+from rhosocial.user.models.identity.profile import (
     DEFAULT_STATUS,
     AsyncProfileRecord,
     AsyncUserInfo,
@@ -33,7 +33,7 @@ from rhosocial.user.identity.session import (
     DISABLED_STATUS,
     AsyncSessionEpoch,
 )
-from rhosocial.user.identity.token import (
+from rhosocial.user.models.identity.token import (
     AsyncLocalToken,
     AsyncLocalTokenIssuer,
     IssuedLocalToken,

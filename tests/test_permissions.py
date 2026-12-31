@@ -24,11 +24,11 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from rhosocial.activerecord.backend.impl.sqlite.backend import AsyncSQLiteBackend
 from rhosocial.agentplane.security import AsyncJwksCache
-from rhosocial.user.identity.models import AsyncUser
-from rhosocial.user.identity.password import AsyncPasswordAuth
-from rhosocial.user.identity.profile import AsyncUserInfo
-from rhosocial.user.identity.token import AsyncLocalToken
-from rhosocial.user.schema import create_all_async
+from rhosocial.user.models.identity.models import AsyncUser
+from rhosocial.user.models.identity.password import AsyncPasswordAuth
+from rhosocial.user.models.identity.profile import AsyncUserInfo
+from rhosocial.user.models.identity.token import AsyncLocalToken
+from rhosocial.user.models.impl.postgres.schema import create_all_async
 
 from schedule_manager import mcp_server
 from schedule_manager.accounts import LocalAccounts

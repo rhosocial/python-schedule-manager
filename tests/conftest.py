@@ -22,10 +22,10 @@ import os
 import pytest
 from rhosocial.activerecord.backend.impl.postgres.backend import AsyncPostgresBackend
 from rhosocial.activerecord.backend.impl.postgres.config import PostgresConnectionConfig
-from rhosocial.user.identity.models import AsyncUser
-from rhosocial.user.identity.password import AsyncPasswordAuth
-from rhosocial.user.identity.profile import AsyncUserInfo
-from rhosocial.user.identity.token import AsyncLocalToken
+from rhosocial.user.models.identity.models import AsyncUser
+from rhosocial.user.models.identity.password import AsyncPasswordAuth
+from rhosocial.user.models.identity.profile import AsyncUserInfo
+from rhosocial.user.models.identity.token import AsyncLocalToken
 
 from schedule_manager.config import get_db_config
 from schedule_manager.models import Schedule

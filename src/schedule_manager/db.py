@@ -35,10 +35,10 @@ from rhosocial.activerecord.connection.pool import AsyncBackendPool, PoolConfig
 from rhosocial.activerecord.connection.pool import (
     get_current_async_pool as _current_pool,
 )
-from rhosocial.user.identity.models import AsyncUser
-from rhosocial.user.identity.password import AsyncPasswordAuth
-from rhosocial.user.identity.profile import AsyncUserInfo
-from rhosocial.user.identity.token import AsyncLocalToken
+from rhosocial.user.models.identity.models import AsyncUser
+from rhosocial.user.models.identity.password import AsyncPasswordAuth
+from rhosocial.user.models.identity.profile import AsyncUserInfo
+from rhosocial.user.models.identity.token import AsyncLocalToken
 
 from .config import PoolConfigValues, get_db_config, get_pool_config
 from .models import Schedule

@@ -480,7 +480,7 @@ def test_worker_scaling(seeded):
 @pytest.fixture(scope="module")
 async def seeded():
     """Create the dataset: N identities with M schedules each, plus tokens."""
-    from rhosocial.user.identity.token import LocalTokenPrincipal
+    from rhosocial.user.models.identity.token import LocalTokenPrincipal
 
     from schedule_manager.accounts import LocalAccounts
     from schedule_manager.auth import SCOPES

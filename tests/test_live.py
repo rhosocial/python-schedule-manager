@@ -13,9 +13,9 @@ from datetime import datetime, timedelta
 
 import pytest
 from dateutil.tz import tzutc
-from rhosocial.user.identity.profile import AsyncUserInfo
+from rhosocial.user.models.identity.profile import AsyncUserInfo
 from rhosocial.user.identity.session import AsyncUserAccountSource
-from rhosocial.user.identity.token import AsyncLocalTokenVerifier
+from rhosocial.user.models.identity.token import AsyncLocalTokenVerifier
 
 from schedule_manager.accounts import LocalAccounts
 from schedule_manager.auth import SCOPES
@@ -106,7 +106,7 @@ class TestAccountLifecycle:
     async def test_set_password_rotates_the_credential(self, tables):
         user = await LocalAccounts.create("karl", password="pw")
         await LocalAccounts.set_password(user.id, "new-pw")
-        from rhosocial.user.identity.password import check_password_async
+        from rhosocial.user.models.identity.password import check_password_async
 
         reloaded = await LocalAccounts.find(user.id)
         assert await check_password_async(reloaded, "new-pw") is True

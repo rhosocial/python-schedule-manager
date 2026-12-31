@@ -75,10 +75,10 @@ from rhosocial.activerecord.backend.named_expression import resolve_named_expres
 from rhosocial.activerecord.backend.options import ExecutionOptions
 from rhosocial.activerecord.backend.schema import StatementType
 from rhosocial.user.ddl import queries as user_ddl
-from rhosocial.user.identity.models import AsyncUser
-from rhosocial.user.identity.password import AsyncPasswordAuth
-from rhosocial.user.identity.profile import AsyncUserInfo
-from rhosocial.user.identity.token import AsyncLocalToken
+from rhosocial.user.models.identity.models import AsyncUser
+from rhosocial.user.models.identity.password import AsyncPasswordAuth
+from rhosocial.user.models.identity.profile import AsyncUserInfo
+from rhosocial.user.models.identity.token import AsyncLocalToken
 
 from ....config import get_schema_name
 from ....models import Schedule

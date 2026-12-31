@@ -4,7 +4,7 @@
 Two sources, and the deployment selects exactly one:
 
 * **standalone (``local``)** — :class:`PooledSource` around the library's
-  ``rhosocial.user.identity.token.AsyncLocalTokenVerifier``.  A bearer token is
+  ``rhosocial.user.models.identity.token.AsyncLocalTokenVerifier``.  A bearer token is
   opaque; it resolves only if its SHA-256 digest is a row in ``local_tokens``
   and the owning account is still active.  The token check is the library's,
   this service does not reimplement it.
@@ -140,9 +140,9 @@ class CredentialSources:
                 # checked exactly.
                 audience=(identity.audience,),
             )
-        from rhosocial.user.identity.profile import AsyncUserInfo
+        from rhosocial.user.models.identity.profile import AsyncUserInfo
         from rhosocial.user.identity.session import AsyncUserAccountSource
-        from rhosocial.user.identity.token import AsyncLocalTokenVerifier
+        from rhosocial.user.models.identity.token import AsyncLocalTokenVerifier
 
         return PooledSource(
             AsyncLocalTokenVerifier(

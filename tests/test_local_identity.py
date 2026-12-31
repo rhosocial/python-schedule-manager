@@ -31,15 +31,15 @@ import pytest
 from rhosocial.activerecord.backend.impl.postgres.backend import AsyncPostgresBackend
 from rhosocial.activerecord.backend.impl.postgres.config import PostgresConnectionConfig
 from rhosocial.activerecord.backend.impl.sqlite.backend import AsyncSQLiteBackend
-from rhosocial.user.identity.models import AsyncUser
-from rhosocial.user.identity.password import AsyncPasswordAuth
-from rhosocial.user.identity.profile import AsyncUserInfo
+from rhosocial.user.models.identity.models import AsyncUser
+from rhosocial.user.models.identity.password import AsyncPasswordAuth
+from rhosocial.user.models.identity.profile import AsyncUserInfo
 from rhosocial.user.identity.session import (
     AsyncLocalSessionVerifier,
     AsyncUserAccountSource,
 )
-from rhosocial.user.identity.token import AsyncLocalToken, AsyncLocalTokenVerifier
-from rhosocial.user.schema import create_all_async
+from rhosocial.user.models.identity.token import AsyncLocalToken, AsyncLocalTokenVerifier
+from rhosocial.user.models.impl.postgres.schema import create_all_async
 
 import schedule_manager.models.impl.postgres.schema as ddl
 from schedule_manager.accounts import LocalAccounts

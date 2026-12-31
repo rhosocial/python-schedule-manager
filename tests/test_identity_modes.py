@@ -30,7 +30,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from rhosocial.activerecord.backend.errors import DatabaseError
 from rhosocial.agentplane.security import JwtTokenVerifier
-from rhosocial.user.identity.token import AsyncLocalTokenVerifier
+from rhosocial.user.models.identity.token import AsyncLocalTokenVerifier
 
 from schedule_manager.auth import SCOPES, WRITE
 from schedule_manager.config import (
@@ -443,7 +443,7 @@ class TestConsoleTokenOwnsItsRow:
 
     async def test_a_console_token_needs_no_identity_table(self, console_source, keypair, monkeypatch):
         """The whole console check is the JWT: no local table is read."""
-        from rhosocial.user.identity.token import AsyncLocalToken
+        from rhosocial.user.models.identity.token import AsyncLocalToken
 
         async def refuse(_token):
             raise AssertionError("a console token must not be looked up locally")

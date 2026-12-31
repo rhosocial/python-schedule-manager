@@ -765,7 +765,7 @@ class LoginConfig:
 
     def session_verifier(self) -> Any:
         """The cookie verifier every surface of this deployment must share."""
-        from rhosocial.user.identity.profile import AsyncUserInfo
+        from rhosocial.user.models.identity.profile import AsyncUserInfo
         from rhosocial.user.identity.session import (
             AsyncLocalSessionVerifier,
             AsyncUserAccountSource,
