@@ -60,7 +60,8 @@ Do not read `sm_schedules` — nor `rhosocial.user`'s `users`, `user_infos`,
 `backend.execute`. They bypass
 `Model.query()` and are the only route that can miss the user filter. Raw SQL
 does not appear in application code at all: the schema is assembled in
-`schema/`, and no query is written by hand anywhere in `src/`.
+`models/impl/postgres/schema.py`, and no query is written by hand anywhere in
+`src/`.
 
 ## Async Usage
 
@@ -112,19 +113,20 @@ It hands the work to the PostgreSQL backend CLI, which is also usable directly:
 
 ```bash
 python -m rhosocial.activerecord.backend.impl.postgres named-migration \
-    schedule_manager.schema.migrations.CreateSchema --direction up
+    schedule_manager.models.impl.postgres.migration.CreateSchema --direction up
 ```
 
-The statements are the named queries in `schema/queries.py`: plain functions
-that take the dialect and return typed PostgreSQL DDL, addressable one by one
-through `named-expression <module>.<function>`. `schema/migrations.py` orders
-them, and `schema/__init__.py` exposes the same definitions to the tests through
-`resolve_named_expression`, so the schema is written down once.
+The statements are the named queries in `models/impl/postgres/schema.py`: plain
+functions that take the dialect and return typed PostgreSQL DDL, addressable one
+by one through `named-expression <module>.<function>`.
+`models/impl/postgres/migration.py` orders them, and
+`models/impl/postgres/__init__.py` exposes the same definitions to the tests
+through `resolve_named_expression`, so the schema is written down once.
 
 The identity tables are **not** defined here: `users`, `user_infos`,
 `password_auths` and `local_tokens` are published by
-`rhosocial.user.ddl.queries`, and each wrapper in `schema/queries.py` delegates
-to it with `schema=<the deployment's schema>`. That qualifies the table **and
+`rhosocial.user.ddl.queries`, and each wrapper in `models/impl/postgres/schema.py`
+delegates to it with `schema=<the deployment's schema>`. That qualifies the table **and
 every table its foreign keys reference**, which is why the rendered statements
 contain `REFERENCES "<schema>"."users"("id")`. Repeating the column list here
 would be a second definition that drifts.

@@ -41,15 +41,15 @@ from rhosocial.user.identity.session import (
 from rhosocial.user.identity.token import AsyncLocalToken, AsyncLocalTokenVerifier
 from rhosocial.user.schema import create_all_async
 
-import schedule_manager.schema.queries as ddl
+import schedule_manager.models.impl.postgres.schema as ddl
 from schedule_manager.accounts import LocalAccounts
 from schedule_manager.config import LoginConfig
 from schedule_manager.local_login import LocalIdentity
 from schedule_manager.mcp_server import ASSEMBLY, MCP_PATH
 from schedule_manager.models import Schedule
-from schedule_manager.schema import SCHEMA_EXPRESSION, TABLE_EXPRESSIONS
-from schedule_manager.schema.migrations import CreateSchema
-from schedule_manager.schema.queries import CREATE_STATEMENTS
+from schedule_manager.models.impl.postgres import SCHEMA_EXPRESSION, TABLE_EXPRESSIONS
+from schedule_manager.models.impl.postgres.migration import CreateSchema
+from schedule_manager.models.impl.postgres.schema import CREATE_STATEMENTS
 
 IDENTITY_MODELS = (AsyncUser, AsyncUserInfo, AsyncPasswordAuth, AsyncLocalToken)
 
@@ -156,7 +156,7 @@ class TestIdentitySchema:
             assert "IF NOT EXISTS" in statement
 
     def test_indexes_are_qualified_and_standalone(self, offline_backend):
-        from schedule_manager.schema import INDEX_EXPRESSIONS
+        from schedule_manager.models.impl.postgres import INDEX_EXPRESSIONS
 
         for factory in INDEX_EXPRESSIONS:
             sql = factory(offline_backend.dialect).to_sql()[0]

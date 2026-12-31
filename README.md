@@ -118,7 +118,7 @@ schedule-manager token issue --user 1 --expires 7d
 ## 数据模型
 
 **身份表归 `rhosocial.user`，不归本服务**：`users`、`user_infos`、`password_auths`、
-`local_tokens` 由库的命名查询建出，本服务的 `schema/queries.py` 只负责带上
+`local_tokens` 由库的命名查询建出，本服务的 `models/impl/postgres/schema.py` 只负责带上
 `schema=` 并把它们排在正确顺序上。这样列定义只有一份，库加列时本服务不会漏。
 
 本服务自己的表只有 `sm_schedules`。所有表都在本应用的 schema（默认 `schedule`）里，
@@ -477,8 +477,7 @@ src/schedule_manager/
 ├── auth.py         # 每个工具需要哪个 scope（MCP_TOOL_SCOPES）
 ├── credentials.py  # 按部署选定的凭证源（local 令牌表 | agentplane JWKS）
 ├── manifest.py     # /.well-known/agent-app.json 的类型化清单模型
-├── models/         # base.py / user.py / token.py / schedule.py
-├── schema/         # queries.py / migrations.py / _column.py
+├── models/         # base.py / schedule.py / impl/postgres/（schema.py、migration.py）
 ├── mcp_server.py   # agentplane 装配 + 工具
 ├── cli.py          # CLI 入口
 └── setup_db.py     # 建表

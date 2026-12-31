@@ -99,7 +99,7 @@ async def tables(db_config):
     ``user_id`` index.
     """
     from schedule_manager.db import close_pool, connection, create_pool
-    from schedule_manager.schema import create_all, drop_all
+    from schedule_manager.models.impl.postgres import create_all, drop_all
 
     pool = await create_pool(db_config)
     try:

@@ -1,17 +1,24 @@
-# src/schedule_manager/schema/queries.py
-"""Named DDL definitions for the schedule-manager PostgreSQL schema.
+# src/schedule_manager/models/impl/postgres/schema.py
+"""The PostgreSQL DDL: one named statement per function, and their order.
 
-Every statement this service needs is one plain function here: it takes the
-PostgreSQL dialect and returns the typed DDL statement built on that dialect,
-so it is executable by name through the backend CLI::
+``rhosocial-activerecord`` derives no DDL from a model unless the model declares
+storage, so this application declares it here — beside the models it belongs to,
+because PostgreSQL's storage types and constraint clauses are a property of the
+database, not of the Python side.  Each statement is one plain function that
+takes the PostgreSQL dialect and returns the typed statement built on that
+dialect, so it is executable by name through the backend CLI::
 
-    python -m rhosocial.activerecord.backend.impl.postgres named-migration \
-        schedule_manager.schema.migrations.CreateSchema
+    python -m rhosocial.activerecord.backend.impl.postgres named-expression \
+        schedule_manager.models.impl.postgres.schema.create_schedules_table \
+        --db-file … --param schema=schedule
 
-These functions are the only place the schema is written down.
-``schema/__init__`` orders them, ``schema/migrations.py`` applies them, and the
-offline tests render the same objects, so a column cannot be added here and
-missing from one of the other two.
+These functions are the only place the schema is written down.  The orderings in
+this module (:data:`CREATE_STATEMENTS` / :data:`TABLE_EXPRESSIONS` /
+:data:`DROP_EXPRESSIONS`) are what
+:mod:`schedule_manager.models.impl.postgres.migration` applies, and
+:func:`create_all` / :func:`drop_all` are the same statements applied
+programmatically for tests, so a column cannot be added here and missing from
+one of the other two.
 
 **The identity tables are not defined here.**  ``users``, ``user_infos``,
 ``password_auths`` and ``local_tokens`` belong to :mod:`rhosocial.user`, which
@@ -33,15 +40,25 @@ exist before the one pointing at it.  ``CREATE_STATEMENTS`` and
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from rhosocial.activerecord.backend.expression.objects import Schema
+from rhosocial.activerecord.backend.expression import (
+    ColumnConstraint,
+    ColumnDefaultConstraint,
+    ColumnDefinition,
+    ColumnForeignKeyConstraint,
+    ColumnNotNullConstraint,
+    ColumnPrimaryKeyConstraint,
+    ColumnUniqueConstraint,
+)
+from rhosocial.activerecord.backend.expression.objects import Index, Schema, Table
 from rhosocial.activerecord.backend.expression.statements import (
     CreateIndexStatement,
     CreateSchemaStatement,
     CreateTableStatement,
     DropSchemaStatement,
     DropTableStatement,
+    ReferentialAction,
 )
 from rhosocial.activerecord.backend.expression.types import (
     BooleanType,
@@ -54,18 +71,24 @@ from rhosocial.activerecord.backend.expression.types import (
 from rhosocial.activerecord.backend.impl.postgres.expression.types import (
     PostgresSerialType,
 )
+from rhosocial.activerecord.backend.named_expression import resolve_named_expression
+from rhosocial.activerecord.backend.options import ExecutionOptions
+from rhosocial.activerecord.backend.schema import StatementType
 from rhosocial.user.ddl import queries as user_ddl
 from rhosocial.user.identity.models import AsyncUser
 from rhosocial.user.identity.password import AsyncPasswordAuth
 from rhosocial.user.identity.profile import AsyncUserInfo
 from rhosocial.user.identity.token import AsyncLocalToken
 
-from ..config import get_schema_name
-from ..models import Schedule
-from ._column import ColumnClauses, StatementClauses
+from ....config import get_schema_name
+from ....models import Schedule
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from rhosocial.activerecord.backend.expression.bases import SQLDialectBase
+    from rhosocial.activerecord.backend.expression.types import DataType
+    from rhosocial.activerecord.backend.impl.postgres.backend import (
+        AsyncPostgresBackend,
+    )
 
 #: Read off the owning model rather than repeated here.  A table name that
 #: exists in two places is a rename waiting to be half-applied, and the model is
@@ -112,6 +135,133 @@ class SchemaQualification:
         if schema is None:
             return get_schema_name() or None
         return schema or None
+
+
+class ColumnClauses:
+    """Builders for the clauses one column definition is assembled from.
+
+    No value object of its own: the methods are pure translations from "what the
+    column is" to the clause nodes the dialect renders.
+    """
+
+    @staticmethod
+    def definition(
+        dialect: SQLDialectBase,
+        name: str,
+        data_type: DataType,
+        *,
+        primary_key: bool = False,
+        not_null: bool = False,
+        unique: bool = False,
+        default: Any | None = None,
+        references: tuple[str, str] | None = None,
+        on_delete: ReferentialAction | None = None,
+        schema: str | None = None,
+    ) -> ColumnDefinition:
+        """Build one ``ColumnDefinition``.
+
+        ``references`` is ``(table, column)``; combined with ``on_delete`` it
+        emits a column-level ``FOREIGN KEY``.  ``schema`` qualifies both the
+        referenced table and — through the enclosing statement — the table
+        being defined, so a foreign key can never bind to a same-named table in
+        another schema.
+
+        ``PRIMARY KEY``, ``UNIQUE`` and ``FOREIGN KEY`` are emitted *anonymous*,
+        so PostgreSQL names them ``<table>_<column>_pkey`` / ``_key`` / ``_fkey``,
+        which are unique because the table name is.  A name spelled here would
+        be derived from the *column* alone and collide the moment two tables
+        share one — four tables in this schema each carry a ``user_id``.
+
+        So nothing here may rely on a constraint name.  A name that has to be
+        unique belongs in ``table_constraints`` with a name derived from the
+        table — which is exactly the distinction that renaming a table exposed.
+        """
+        constraints: list[ColumnConstraint] = []
+        if primary_key:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnPrimaryKeyConstraint(dialect))
+            )
+        if not_null:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnNotNullConstraint(dialect))
+            )
+        if unique:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnUniqueConstraint(dialect))
+            )
+        if default is not None:
+            constraints.append(
+                ColumnConstraint(dialect, branch=ColumnDefaultConstraint(dialect, default))
+            )
+        if references is not None:
+            table, target = references
+            constraints.append(
+                ColumnConstraint(
+                    dialect,
+                    branch=ColumnForeignKeyConstraint(
+                        dialect,
+                        (Table(dialect, table, schema_name=schema), [target]),
+                        on_delete=on_delete,
+                    ),
+                )
+            )
+        return ColumnDefinition(
+            dialect,
+            name,
+            data_type,
+            constraints=constraints or None,
+        )
+
+    @staticmethod
+    def table(
+        name: str, dialect: SQLDialectBase, schema: str | None = None
+    ) -> Table:
+        """The ``Table`` object a statement points at, qualified when asked."""
+        return Table(dialect, name, schema_name=schema)
+
+
+class StatementClauses:
+    """Builders for the statements that are not a column definition."""
+
+    @staticmethod
+    def create_index(
+        dialect: SQLDialectBase,
+        index_name: str,
+        table_name: str,
+        columns: list[str],
+        *,
+        unique: bool = False,
+        schema: str | None = None,
+    ) -> CreateIndexStatement:
+        """Build a standalone ``CREATE INDEX IF NOT EXISTS``.
+
+        Index names share one PostgreSQL namespace, but the name is kept as
+        declared so a deployment that moves the table between schemas does not
+        have to rename an existing index.
+
+        Indexes are not inlined in ``CREATE TABLE``: PostgreSQL's planner
+        suggests the split layout, and the statement refuses an inline index
+        unless the dialect suggests the single-statement one.
+        """
+        return CreateIndexStatement(
+            dialect,
+            index=Index(dialect, index_name),
+            table=Table(dialect, table_name, schema_name=schema),
+            columns=columns,
+            unique=unique,
+            if_not_exists=True,
+        )
+
+    @staticmethod
+    def drop_table(
+        dialect: SQLDialectBase,
+        table_name: str,
+        schema: str | None = None,
+    ) -> DropTableStatement:
+        """Build ``DROP TABLE IF EXISTS``."""
+        return DropTableStatement(
+            dialect, Table(dialect, table_name, schema_name=schema), if_exists=True
+        )
 
 
 # ── schema ───────────────────────────────────────────────────────────────────
@@ -370,3 +520,88 @@ DROP_STATEMENTS: tuple[str, ...] = (
     f"{__name__}.drop_users_table",
     f"{__name__}.drop_schema",
 )
+
+
+class NamedQuery:
+    """How the resolver, the CLI and the tests address one named query."""
+
+    @staticmethod
+    def qualified(function: Any) -> str:
+        """The dotted name of *function*, as the CLI would be given it."""
+        return f"{function.__module__}.{function.__qualname__}"
+
+    @staticmethod
+    async def apply(backend: AsyncPostgresBackend, function: Any) -> None:
+        """Resolve the query against the backend's dialect and execute it."""
+        statement = resolve_named_expression(
+            NamedQuery.qualified(function), backend.dialect
+        )
+        await backend.execute(
+            *statement.to_sql(),
+            options=ExecutionOptions(stmt_type=StatementType.DDL),
+        )
+
+
+#: The schema itself, applied before anything that lives in it.
+SCHEMA_EXPRESSION = create_schema
+
+#: ``(table name, named query)`` in dependency order.  Names come from the
+#: models, so renaming a table is a one-line change there and cannot half-apply
+#: here.
+TABLE_EXPRESSIONS: tuple[tuple[str, Any], ...] = (
+    (USERS_TABLE, create_users_table),
+    (USER_INFOS_TABLE, create_user_infos_table),
+    (PASSWORD_AUTHS_TABLE, create_password_auths_table),
+    (LOCAL_TOKENS_TABLE, create_local_tokens_table),
+    (SCHEDULES_TABLE, create_schedules_table),
+)
+
+#: Indexes are standalone statements: PostgreSQL's planner suggests the split
+#: ``CREATE TABLE`` / ``CREATE INDEX`` layout, and the statement refuses an
+#: inline index on that layout.
+INDEX_EXPRESSIONS = (
+    create_user_infos_status_index,
+    create_local_tokens_user_index,
+    create_schedules_user_index,
+)
+
+#: Children before parents, so a foreign key never blocks its own drop; the
+#: schema goes last.
+DROP_ORDER = (
+    SCHEDULES_TABLE,
+    LOCAL_TOKENS_TABLE,
+    PASSWORD_AUTHS_TABLE,
+    USER_INFOS_TABLE,
+    USERS_TABLE,
+)
+
+#: ``(table name, named query)`` in :data:`DROP_ORDER` order.
+DROP_EXPRESSIONS: tuple[tuple[str, Any], ...] = (
+    (SCHEDULES_TABLE, drop_schedules_table),
+    (LOCAL_TOKENS_TABLE, drop_local_tokens_table),
+    (PASSWORD_AUTHS_TABLE, drop_password_auths_table),
+    (USER_INFOS_TABLE, drop_user_infos_table),
+    (USERS_TABLE, drop_users_table),
+)
+
+#: The schema drop that follows every table.
+SCHEMA_DROP_EXPRESSION = drop_schema
+
+
+async def create_all(backend: AsyncPostgresBackend) -> list[str]:
+    """Create the schema, every table and every index if absent."""
+    await NamedQuery.apply(backend, SCHEMA_EXPRESSION)
+    created: list[str] = []
+    for name, factory in TABLE_EXPRESSIONS:
+        await NamedQuery.apply(backend, factory)
+        created.append(name)
+    for factory in INDEX_EXPRESSIONS:
+        await NamedQuery.apply(backend, factory)
+    return created
+
+
+async def drop_all(backend: AsyncPostgresBackend) -> None:
+    """Drop every table, children before parents, then the schema."""
+    for _name, factory in DROP_EXPRESSIONS:
+        await NamedQuery.apply(backend, factory)
+    await NamedQuery.apply(backend, SCHEMA_DROP_EXPRESSION)

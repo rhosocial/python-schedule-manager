@@ -488,7 +488,7 @@ async def seeded():
     from schedule_manager.db import close_pool, connection, create_pool
     from schedule_manager.identity import set_cli_principal
     from schedule_manager.models import Schedule
-    from schedule_manager.schema import create_all, drop_all
+    from schedule_manager.models.impl.postgres import create_all, drop_all
 
     configure_logging()
     rng = random.Random(SEED)

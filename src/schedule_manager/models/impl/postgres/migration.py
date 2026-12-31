@@ -1,12 +1,13 @@
-# src/schedule_manager/schema/migrations.py
+# src/schedule_manager/models/impl/postgres/migration.py
 """Provisioning migration for the schedule-manager schema.
 
-The statements are the named queries in :mod:`schedule_manager.schema.queries`;
-this module only orders them.  The backend CLI applies it, so the deploy step
-never issues DDL from the application itself::
+The statements are the named queries in
+:mod:`schedule_manager.models.impl.postgres.schema`; this module only orders
+them.  The backend CLI applies it, so the deploy step never issues DDL from the
+application itself::
 
     python -m rhosocial.activerecord.backend.impl.postgres named-migration \
-        schedule_manager.schema.migrations.CreateSchema --direction up
+        schedule_manager.models.impl.postgres.migration.CreateSchema --direction up
 
 ``up`` and ``down`` are idempotent by construction: every CREATE is
 ``IF NOT EXISTS`` and every DROP is ``IF EXISTS``, which is the whole reason
@@ -18,7 +19,7 @@ from __future__ import annotations
 from rhosocial.activerecord.backend.migration import MigrationContext, NamedMigration
 from rhosocial.activerecord.backend.named_expression import resolve_named_expression
 
-from .queries import CREATE_STATEMENTS, DROP_STATEMENTS
+from .schema import CREATE_STATEMENTS, DROP_STATEMENTS
 
 
 class CreateSchema(NamedMigration):

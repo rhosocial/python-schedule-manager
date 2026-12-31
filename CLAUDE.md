@@ -52,12 +52,12 @@ src/schedule_manager/
 ├── locales/        # six UN working languages for the permission page
 ├── models/         # ActiveRecord models this service owns
 │   ├── base.py     # UserScopedQuery / UserOwnedMixin / JsonbListMixin
-│   └── schedule.py # Schedule
-├── schema/         # PostgreSQL DDL as named queries (IF NOT EXISTS; no migrations)
-│   ├── _column.py  # ColumnClauses / StatementClauses builders
-│   ├── queries.py  # one named expression per statement (CLI-executable)
-│   ├── migrations.py # CreateSchema: applies them in order
-│   └── __init__.py # ordering metadata + programmatic apply for tests
+│   ├── schedule.py # Schedule
+│   └── impl/       # the dialect-specific half of the models
+│       └── postgres/
+│           ├── schema.py    # ColumnClauses / StatementClauses + one named query per statement
+│           ├── migration.py # CreateSchema: applies them in order
+│           └── __init__.py  # ordering metadata + programmatic apply for tests
 ├── templates/      # base.html shell + permissions.html declaration page
 ├── mcp_server.py   # Streamable HTTP MCP server (+ surface gateway in local mode)
 ├── cli.py          # CLI entry point
@@ -81,8 +81,8 @@ cross-user data leak.
    `password_auths` / `local_tokens` with `CTEQuery`, `SetOperationQuery` or
    `backend.execute`.** Those bypass `Model.query()` and are the only path that
    can miss the user filter. There is no hand-written SQL on the request path —
-   the schema is assembled in `schema/` — so this rule has nothing to route
-   around.
+   the schema is assembled in `models/impl/postgres/schema.py` — so this rule
+   has nothing to route around.
 
 4. **The MCP assembly is agentplane's `build_mcp_app`, and scopes are enforced
    per tool.** `MCPServer(auth=auth_settings(issuer, resource),
@@ -146,7 +146,7 @@ cross-user data leak.
    `sm_schedules` keeps its `sm_` prefix because it is this service's own row;
    the schema (default `schedule`, `RHOSOCIAL_SCHEDULE_DB_SCHEMA`) is what keeps
    both out of another service's way. Table names are read off the models and
-   never repeated in `schema/`.
+   never repeated in `models/impl/postgres/schema.py`.
 
 10. **`agentplane` mode constructs nothing local.** No sign-in surface, no
     password seam, no local token verifier, no `get_login_config()` read. The
@@ -183,7 +183,8 @@ fresh or strong re-authentication, because no action here hands out a credential
   request path calls the issuer or the console.
 - **`rhosocial-user` is a direct dependency for now**: `local` is the default
   mode and its identity rows are part of the schema this service provisions, so
-  `db.py`, `schema/queries.py`, `accounts.py` and `local_login.py` import it
+  `db.py`, `models/impl/postgres/schema.py`, `accounts.py` and `local_login.py`
+  import it
   (the last three at module level). The norm is that a domain application
   declares only agentplane and receives `rhosocial.user` through agentplane's
   `local-identity` extra; that extra does not exist yet, so the declaration stays

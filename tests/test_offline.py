@@ -20,14 +20,14 @@ from schedule_manager.config import ServerConfig
 from schedule_manager.errors import Unauthenticated
 from schedule_manager.identity import current_user_id
 from schedule_manager.models import Schedule, UserScopedQuery
-from schedule_manager.schema import (
+from schedule_manager.models.impl.postgres import (
     INDEX_EXPRESSIONS,
     SCHEMA_EXPRESSION,
     TABLE_EXPRESSIONS,
     NamedQuery,
 )
-from schedule_manager.schema.migrations import CreateSchema
-from schedule_manager.schema.queries import (
+from schedule_manager.models.impl.postgres.migration import CreateSchema
+from schedule_manager.models.impl.postgres.schema import (
     CREATE_STATEMENTS,
     LOCAL_TOKENS_TABLE,
     SCHEDULES_TABLE,
