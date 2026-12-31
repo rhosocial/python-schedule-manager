@@ -504,4 +504,4 @@ wheels/            # build-wheels.sh 的产物，被 .gitignore 忽略
 
 ## 许可证
 
-MIT
+Apache-2.0

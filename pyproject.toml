@@ -7,7 +7,7 @@ name = "schedule-manager"
 version = "0.2.0"
 description = "Multi-user schedule management over MCP (Streamable HTTP) and CLI, authenticated with bearer tokens"
 readme = "README.md"
-license = "MIT"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
 authors = [
     { name = "vistart", email = "i@vistart.me" }

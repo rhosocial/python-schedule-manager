@@ -203,7 +203,7 @@ class ScheduleManifest:
 
     NAME = "Schedule Manager"
     SOURCE = "https://github.com/vistart/schedule-manager"
-    LICENSE = "MIT"
+    LICENSE = "Apache-2.0"
     #: The sign-in page is the one UI this service serves, and it ships with the
     #: six UN working languages (the library's catalogues).  ``zh-CN`` is the
     #: manifest's spelling of the ``zh_CN`` catalogue directory.
