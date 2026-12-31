@@ -23,7 +23,7 @@ one of the other two.
 **The identity tables are not defined here.**  ``users``, ``user_infos``,
 ``password_auths`` and ``local_tokens`` belong to :mod:`rhosocial.user`, which
 publishes their definitions as its own named queries
-(:mod:`rhosocial.user.ddl.queries`).  Each function below delegates to that
+(:mod:`rhosocial.user.models.impl.postgres.schema`).  Each function below delegates to that
 library, passing the deployment's schema so the table names **and the tables
 their foreign keys reference** are qualified together.  Repeating the column
 list here would be a second definition that drifts the first time the library
@@ -74,7 +74,7 @@ from rhosocial.activerecord.backend.impl.postgres.expression.types import (
 from rhosocial.activerecord.backend.named_expression import resolve_named_expression
 from rhosocial.activerecord.backend.options import ExecutionOptions
 from rhosocial.activerecord.backend.schema import StatementType
-from rhosocial.user.ddl import queries as user_ddl
+from rhosocial.user.models.impl.postgres import schema as user_ddl
 from rhosocial.user.models.identity.models import AsyncUser
 from rhosocial.user.models.identity.password import AsyncPasswordAuth
 from rhosocial.user.models.identity.profile import AsyncUserInfo
